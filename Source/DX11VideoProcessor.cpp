@@ -11591,6 +11591,16 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 		{
 			const float f = m_ClipGuard.StableTopBarFrac();
 			if (m_ClipGuard.StableBarsValid() && (m_bnTopFrac < 0.0f || f < m_bnTopFrac)) m_bnTopFrac = f;
+			// 1.2.0: a full-frame picture (a source's menu before the film) kept the banner at the
+			// top of the screen for the whole film. A bigger top bar that holds for 10 s now moves
+			// it down onto the picture.
+			const ULONGLONG now = GetTickCount64();
+			if (m_ClipGuard.StableBarsValid() && m_bnTopFrac >= 0.0f && f > m_bnTopFrac + 0.01f) {
+				if (m_bnCandSince == 0 || std::abs(f - m_bnCand) > 0.01f) { m_bnCand = f; m_bnCandSince = now; }
+				else if (now - m_bnCandSince >= 10000) { m_bnTopFrac = f; m_bnCandSince = 0; }
+			} else {
+				m_bnCandSince = 0;
+			}
 		}
 		actTop += (int)(std::max(0.0f, m_bnTopFrac) * vh);
 		actBot -= (int)(m_ClipGuard.StableBottomBarFrac() * vh);

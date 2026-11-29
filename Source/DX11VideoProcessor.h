@@ -923,6 +923,8 @@ private:
 	bool OutGammaActive() const;
 	CRect m_bnVideo;                     // 2.88.0: banner: the video rect its top was worked out for
 	float m_bnTopFrac = -1.0f;           // 2.88.0: the smallest top bar seen in this film (-1 none yet)
+	float m_bnCand = 0.0f;               // 1.2.0: a bigger top bar waiting to hold for 10 s
+	ULONGLONG m_bnCandSince = 0;         // 1.2.0: since when (0 none)
 	REFERENCE_TIME m_SkipGraceT = 0;     // played time since the start or seek, up to 10 s
 	UINT     m_ClipGuardDelayPos = 0;
 	UINT     m_ClipGuardDelayRing = 0;  // slots in use (look-ahead + 1), 0 = off
