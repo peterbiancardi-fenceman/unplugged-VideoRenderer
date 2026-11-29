@@ -40,6 +40,7 @@
 #include "BYTETracker.h"
 #include "ClipGuard.h"
 #include "NeuralUpscale.h"
+#include <thread>   // 1.2.1: frame lock
 #include "Ravu.h"       // 0.9.6
 #include "SSimDown.h"   // 0.9.6
 
@@ -919,6 +920,26 @@ private:
 	// the 10 s after a seek, don't count (the picture is still settling).
 	unsigned m_LastFrames = 0;           // frame count on the last frame (a drop means a new file)
 	unsigned m_SkipBase = 0;             // skipped frames not counted
+	// 1.2.1: frame lock (file playback). A thread notes when each refresh happens (DXGI
+	// WaitForVBlank); every film frame is aimed at a refresh N refreshes after the previous
+	// frame's (2 at 47.952 Hz) and presented just after the refresh before it, so jitter of a
+	// millisecond no longer decides between two refreshes. When the film's clock and the display
+	// drift a whole refresh apart, the aim moves by one refresh, once. Not for Video Processor
+	// (Low latency times those frames). CLIPGUARD_FRAME_LOCK=1 (set by the player).
+	std::thread m_flThread;
+	std::atomic<bool> m_flRun{ false };
+	std::atomic<LONGLONG> m_flVb{ 0 };       // the last refresh (QPC)
+	std::atomic<LONGLONG> m_flPeriod{ 0 };   // the measured refresh period (QPC ticks)
+	LONGLONG m_flTarget = 0;                 // the refresh the last frame was aimed at (QPC), 0 none
+	unsigned m_flFrames = 0, m_flHolds = 0, m_flShifts = 0;
+	bool m_flUsed = false;                   // the last frame went through the lock
+	double m_flOff = 0.0;                    // QPC minus stream time (QPC ticks), smoothed
+	int m_flEvent = 0;                       // this frame: 0 steady, 1 hold, 2 shift, 3 (re)start
+	bool m_flOffValid = false;
+	bool FrameLockOn() const;
+	void FrameLockStart();
+	void FrameLockStop();
+	bool FrameLockWait(REFERENCE_TIME frameStartTime, int field);
 	bool m_bOutGammaWas = false;         // 2.88.1
 	bool OutGammaActive() const;
 	CRect m_bnVideo;                     // 2.88.0: banner: the video rect its top was worked out for

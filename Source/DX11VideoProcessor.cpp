@@ -23,6 +23,7 @@
 #include <Mferror.h>
 #include <Mfidl.h>
 #include <optional>
+#include <mmsystem.h>   // 1.2.1: timeBeginPeriod (frame lock)
 #include <limits>
 #include <algorithm>
 #include "Helper.h"
@@ -596,6 +597,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 
 CDX11VideoProcessor::~CDX11VideoProcessor()
 {
+	FrameLockStop();   // 1.2.1
 	for (const auto& [displayName, state] : m_hdrModeSavedState) {
 		DisplayConfig_t displayConfig = {};
 		if (GetDisplayConfig(displayName.c_str(), displayConfig)) {
@@ -1003,6 +1005,7 @@ void CDX11VideoProcessor::ReleaseSwapChain()
 	if (m_pDXGISwapChain1) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
 	}
+	FrameLockStop();   // 1.2.1: its output goes with the swap chain
 	m_pDXGIOutput.Release();
 	m_pDXGISwapChain4.Release();
 	m_pDXGISwapChain1.Release();
@@ -6967,6 +6970,116 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 	return hr;
 }
 
+// ---- 1.2.1: frame lock (see the header) ---------------------------------------------------
+bool CDX11VideoProcessor::FrameLockOn() const
+{
+	char v[4] = {};
+	const DWORD n = GetEnvironmentVariableA("CLIPGUARD_FRAME_LOCK", v, (DWORD)sizeof(v));
+	return n > 0 && n < sizeof(v) && v[0] == '1';
+}
+
+void CDX11VideoProcessor::FrameLockStart()
+{
+	if (m_flRun || !m_pDXGIOutput) return;
+	CComPtr<IDXGIOutput> out = m_pDXGIOutput;
+	m_flVb = 0; m_flPeriod = 0; m_flTarget = 0;
+	m_flRun = true;
+	timeBeginPeriod(1);   // 1 ms sleeps for the wait before each present
+	m_flThread = std::thread([this, out]() {
+		LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+		LONGLONG prev = 0;
+		while (m_flRun) {
+			if (FAILED(out->WaitForVBlank())) { Sleep(10); prev = 0; continue; }
+			LARGE_INTEGER q; QueryPerformanceCounter(&q);
+			if (prev) {
+				const LONGLONG d = q.QuadPart - prev, p = m_flPeriod;
+				if (p == 0) { if (d > fq.QuadPart / 250 && d < fq.QuadPart / 20) m_flPeriod = d; }   // 4-50 ms
+				else if (d > p * 3 / 4 && d < p * 5 / 4) m_flPeriod = (p * 63 + d) / 64;           // a missed one is left out
+			}
+			prev = q.QuadPart;
+			m_flVb = q.QuadPart;
+		}
+	});
+	m_pFilter->LogLine("renderer: frame lock started");
+}
+
+void CDX11VideoProcessor::FrameLockStop()
+{
+	if (!m_flThread.joinable()) return;
+	m_flRun = false;
+	m_flThread.join();
+	timeEndPeriod(1);
+	m_flTarget = 0;
+	m_flUsed = false;
+	m_flOffValid = false;
+}
+
+// Called after drawing, just before Present. True when the frame was timed here (the old
+// SyncFrameToStreamTime is skipped then).
+bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field)
+{
+	const bool want = FrameLockOn() && !LatencyLive() && field == 1 && !m_bDoubleFrames && frameStartTime != INVALID_TIME
+		&& m_pFilter->m_filterState == State_Running && m_rtAvgTimePerFrame > 0;
+	if (!want) {
+		if (m_flUsed) { m_flUsed = false; m_flTarget = 0; m_flOffValid = false; }
+		if (!FrameLockOn() || LatencyLive()) FrameLockStop();
+		return false;
+	}
+	FrameLockStart();
+	LARGE_INTEGER fq, now; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&now);
+	const LONGLONG f = fq.QuadPart, P = m_flPeriod, V = m_flVb;
+	if (P <= 0 || V <= 0 || now.QuadPart - V > 4 * P) return false;   // no refresh timing yet
+	CRefTime st;
+	if (FAILED(m_pFilter->StreamTime(st))) return false;
+	// the due time from the frame's own time stamp plus a smoothed link between the
+	// playback clock and QPC (read frame by frame, the playback clock jumps by several ms).
+	const double offRaw = (double)now.QuadPart - (double)(REFERENCE_TIME)st * (double)f / 10000000.0;
+	if (!m_flOffValid || std::abs(offRaw - m_flOff) > (double)f * 0.05) { m_flOff = offRaw; m_flOffValid = true; m_flTarget = 0; }   // start, seek, pause
+	else m_flOff += (offRaw - m_flOff) / 64.0;   // about 2.7 s at 24 fps
+	const LONGLONG T = (LONGLONG)((double)frameStartTime * (double)f / 10000000.0 + m_flOff);   // due (QPC)
+	const LONGLONG durQ = (LONGLONG)((double)m_rtAvgTimePerFrame * (double)f / 10000000.0);
+	const LONGLONG N = (durQ + P / 2) / P;   // refreshes per frame
+	if (N < 1 || N > 4) return false;
+	auto snap = [&](LONGLONG x) -> LONGLONG {
+		const double k = std::floor((double)(x - V) / (double)P + 0.5);
+		return V + (LONGLONG)(k * (double)P);
+	};
+	// the first refresh this frame can still make: presented at least 1.5 ms before it
+	const LONGLONG safety = f * 3 / 2000;
+	const LONGLONG kMin = V + ((now.QuadPart + safety - V + P - 1) / P) * P;
+	// aimed one refresh after the frame's time. Files are released up to about 15 ms
+	// late by the playback clock; aimed at the nearest refresh such a frame missed it,
+	// was held, then shifted back: about one correction a second.
+	LONGLONG tgt;
+	m_flEvent = 0;
+	if (!m_flUsed || m_flTarget == 0 || T - m_flTarget > 8 * P || m_flTarget - T > 8 * P) {
+		tgt = std::max(snap(T + P), kMin);   // (re)start: the refresh one after the frame's time
+		m_flEvent = 3;
+	} else {
+		tgt = snap(m_flTarget + N * P);   // the steady rhythm
+		if (tgt < kMin) {
+			tgt = kMin; m_flHolds++; m_flEvent = 1;    // can't make it: one frame stays up a refresh longer
+		} else if (tgt - T > P * 5 / 2 && tgt - P >= kMin) {
+			tgt -= P; m_flShifts++; m_flEvent = 2;     // drifted far behind: one frame a refresh shorter
+		}
+	}
+	m_flTarget = tgt;
+	m_flUsed = true;
+	m_flFrames++;
+	// wait until just after the refresh before the target, then present (it shows at the target)
+	const LONGLONG wake = tgt - P + f / 1000;
+	if (wake - now.QuadPart < 3 * P) {
+		for (;;) {
+			LARGE_INTEGER q; QueryPerformanceCounter(&q);
+			const LONGLONG left = wake - q.QuadPart;
+			if (left <= 0) break;
+			const LONGLONG ms = left * 1000 / f;
+			if (ms >= 2) Sleep((DWORD)(ms - 1)); else YieldProcessor();
+		}
+	}
+	return true;
+}
+
 HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
 {
 	// Frame canary + params row (kept at the very top so nothing can gate it out)
@@ -7931,7 +8044,8 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		DLogIf(FAILED(hr), L"WaitForVBlank failed with error {}", HR2Str(hr));
 	}
 
-	if (m_bAdjustPresentTime) {
+	// 1.2.1: frame lock (file playback), else the old timing
+	if (!FrameLockWait(frameStartTime, field) && m_bAdjustPresentTime) {
 		SyncFrameToStreamTime(frameStartTime);
 	}
 
@@ -11952,6 +12066,11 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 				const unsigned skipped = skippedAll > m_SkipBase ? skippedAll - m_SkipBase : 0;   // not those of the first 10 s
 				if (fpsOut > 1.0) g.items.push_back({ std::format(L"{:.3f} fps drawn, {} skipped", fpsOut, skipped), skipped ? 2 : 0 });
 				else g.items.push_back({ std::format(L"{} skipped", skipped), skipped ? 2 : 0 });
+			}
+			// 1.2.1: frame lock (file playback)
+			if (m_flUsed && m_flPeriod > 0) {
+				LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+				g.items.push_back({ std::format(L"Frame lock: refresh {:.3f} ms, {} holds, {} shifts", (double)m_flPeriod * 1000.0 / (double)fq.QuadPart, m_flHolds, m_flShifts), 0 });
 			}
 			// 2.109.0: ClipBit (Detail and Grain for low-bitrate 4K films)
 			if (m_view.magic == 0x56574543 && m_view.cbMode > 0) {
