@@ -1035,7 +1035,7 @@ UINT CDX11VideoProcessor::GetPostScaleSteps()
 	if (m_pPSTaste && m_pTasteParams) {
 		nSteps++;
 	}
-	if (m_bMLActive && m_pPSMLBars && m_bMLBarsEnabled && !m_bMLDebugCopy && !m_bHDRPassthroughRaw) {
+	if (m_bMLActive && m_pPSMLBars && m_bMLBarsEnabled && !m_bMLDebugCopy && !m_bMLTransition && !m_bHDRPassthroughRaw) {
 		nSteps++; // P0 bar repaint
 	}
 	// ClipGuard pass: counted whenever it is ready, so the ring is sized for it.
@@ -2384,6 +2384,10 @@ void CDX11VideoProcessor::UpdateMLActive()
 		return;
 	}
 	m_bMLActive = bActive;
+	// From Unplugged 2.3.0 (spedagadi): the first frame of the new state runs the ML steps as a
+	// copy: the params and the feature textures were just reset, so that frame was drawn with
+	// reset parameters (a visible flash).
+	m_bMLTransition = true;
 
 	// Transition: reset per-activation state, not resources.
 	m_lastMLParams = {};
@@ -5137,7 +5141,9 @@ void CDX11VideoProcessor::UpdateTexParams(int cdepth)
 {
 	switch (m_iTexFormat) {
 	case TEXFMT_AUTOINT:
-		m_InternalTexFmt = (cdepth > 8 || m_bVPUseRTXVideoHDR) ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+		// From Unplugged 2.3.0 (spedagadi): 10-bit also when the display link is 10-bit, so an 8-bit
+		// source isn't processed at 8-bit and then sent over a 10-bit link.
+		m_InternalTexFmt = (cdepth > 8 || m_bVPUseRTXVideoHDR || m_DisplayBitsPerChannel >= 10) ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
 		break;
 	case TEXFMT_8INT:    m_InternalTexFmt = DXGI_FORMAT_B8G8R8A8_UNORM;     break;
 	case TEXFMT_10INT:   m_InternalTexFmt = DXGI_FORMAT_R10G10B10A2_UNORM;  break;
@@ -9399,7 +9405,7 @@ HRESULT CDX11VideoProcessor::DrawMLMicroContrast(Tex2D_t* pInput, ID3D11Texture2
 	if (!m_pPSMLShadow || !m_pMLParams) {
 		return S_OK;      // grade resources not built: nothing to draw, not an error
 	}
-	const bool bCopy = m_bMLDebugCopy || m_bHDRPassthroughRaw;
+	const bool bCopy = m_bMLDebugCopy || m_bHDRPassthroughRaw || m_bMLTransition;   // + the ML transition frame (Unplugged 2.3.0)
 	// Skin LUT (t1) for person-gated skin damping, semseg mask (t2) for the
 	// person .g term. Re-bound here because the deferred position runs after the
 	// taste and custom post-scale passes, which do not preserve these slots.
@@ -9651,7 +9657,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			// MLDebugPassthrough: bind the proven copy shader to all three steps
 			// to bisect "bad ML shader math" vs "broken step plumbing".
 			// Raw HDR/DV passthrough also copies every ML step (ring stays intact).
-			const bool bCopy = m_bMLDebugCopy || m_bHDRPassthroughRaw;
+			const bool bCopy = m_bMLDebugCopy || m_bHDRPassthroughRaw || m_bMLTransition;   // + the ML transition frame (Unplugged 2.3.0)
 			ID3D11PixelShader* psHighlight = bCopy ? m_pPS_Simple.p : m_pPSMLHighlight.p;
 			ID3D11PixelShader* psGamma     = bCopy ? m_pPS_Simple.p : m_pPSMLGamma.p;
 			// psShadow (the MC shader) is bound inside DrawMLMicroContrast, which is
@@ -9927,7 +9933,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				LogSkinMetric(pRT, rect);
 			}
 
-			if (m_bMLActive && m_pPSMLBars && m_bMLBarsEnabled && !m_bMLDebugCopy && !m_bHDRPassthroughRaw) {
+			if (m_bMLActive && m_pPSMLBars && m_bMLBarsEnabled && !m_bMLDebugCopy && !m_bMLTransition && !m_bHDRPassthroughRaw) {
 			StepSetting();
 			hr = TextureCopyRect(*pInputTexture, pRT, rect, rect, m_pPSMLBars, m_pMLParams, 0, false);
 			if (m_bMLDebug && m_pMLDebugFile) {
@@ -10165,6 +10171,9 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 	}
 
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Process() : failed with error {}", HR2Str(hr));
+
+	// the transition frame has been drawn through the copy shaders; the next one uses the grade
+	m_bMLTransition = false;
 
 	return hr;
 }

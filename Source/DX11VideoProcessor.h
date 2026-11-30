@@ -423,6 +423,7 @@ private:
 	bool m_bMLDebug = false;
 	int   m_mlSessionId = 0;      // playback session counter (media-type changes) for log triage
 	bool m_bMLDebugCopy = false; // bind ps_simple to the grade steps (bisect test)
+	bool m_bMLTransition = false; // one frame after an ML on/off change: the ML steps copy (Unplugged 2.3.0)
 	bool m_bMLPostWarpMC = false; // draw the MC step after the custom post-scale chain (NLS on)
 	bool m_bMLShadowDebugVis = false;
 	bool m_bMLContrastDebugVis = false;
