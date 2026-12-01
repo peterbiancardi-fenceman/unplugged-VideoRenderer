@@ -1661,6 +1661,8 @@ public:
 	std::wstring m_outDetail;
 	void SetLoad(int gpu, int cpu, float ms, float limit) { m_loadS[m_loadW] = { gpu, cpu, ms, limit }; m_loadW = (m_loadW + 1) % 30; if (m_loadN < 30) m_loadN++; }
 	void SetOutputDetail(const std::wstring& s) { m_outDetail = s; }
+	std::wstring m_flLine;   // 1.2.3: frame lock and RIFE, for the log
+	void SetFrameLockLine(const std::wstring& s) { m_flLine = s; }
 	void SetBitrateHelp(int detail, int grain, int state, int kbps, int mode) { m_bitDetail = detail; m_bitGrain = grain; m_cbState = state; m_cbKbps = kbps; m_cbMode = mode; }
 	int DepthEdges() const { return m_s.depthEdges; }
 	int DepthWide() const { return m_s.depthWide; }
@@ -2098,6 +2100,10 @@ private:
 			char desc[256] = {};
 			WideCharToMultiByte(CP_UTF8, 0, m_lutDesc.c_str(), -1, desc, (int)sizeof(desc), nullptr, nullptr);
 			fprintf(f, "# lut: %s%s%s\n", st, desc[0] && ls != 0 ? " - " : "", ls != 0 ? desc : "");
+		}
+		if (!m_flLine.empty()) {   // 1.2.3
+			std::string fl; for (wchar_t ch : m_flLine) fl += (ch < 128) ? (char)ch : '?';
+			fprintf(f, "# frame lock: %s\n", fl.c_str());
 		}
 		fprintf(f, "# limits: ring %.2f-%.2f flat %.2f-%.2f (or peak %.2f-%.2f) hot spot full up to %.2f x Hot spot below, release after %d frames\n", kHotRingFull, kHotLitRing, kHotFlatMin, kHotFlatFull, kBrightStart, kBrightFull, kHotBelowFull, kReleaseFrames);
 		fprintf(f, "t_s,picture,peak,fix,white,text,hot_pct,spots,lights,lamps,gate,graded,spread,dimmed,flat,ring,near,largest,skipped,grade_map,grade_white,strips,marker");

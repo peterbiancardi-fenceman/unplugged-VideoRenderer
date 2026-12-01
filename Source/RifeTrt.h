@@ -1,0 +1,649 @@
+// ClipGuard 2.141.0 (test): RIFE v4.6 frame interpolation with NVIDIA TensorRT, on the finished
+// picture (the swap chain's back buffer, ClipGuard and everything else already drawn).
+//
+// Nothing of NVIDIA's is shipped with the renderer. The TensorRT runtime (nvinfer_10.dll) and the
+// CUDA runtime (cudart64_*.dll) are loaded from the folder named in
+//   %LOCALAPPDATA%\ClipGuard\rife\path.txt
+// and the engine (RIFE v4.6, motion worked out at half size, built for this GPU by trtexec) is
+//   %LOCALAPPDATA%\ClipGuard\rife\rife.engine
+// Both are made by "Set up RIFE.bat" from the RIFE TensorRT test folder.
+//
+// The model's input (1 x 11 x H x W, fp16, H x W a multiple of 64): the two pictures (RGB 0..1),
+// the time between them (0.5), and four helper planes (vs-mlrt's RIFE form: the x and y grids
+// from -1 to 1 and their steps). Its output: the picture in between (1 x 3 x H x W, fp16).
+// The pictures go in and out through two D3D11 buffers shared with CUDA, packed and unpacked
+// by two compute shaders, so nothing leaves the GPU.
+
+#pragma once
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cmath>
+#include "trt/NvInfer.h"
+
+HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppShaderBlob);
+
+class RifeTrt
+{
+public:
+	~RifeTrt() { Release(); }
+
+	bool Ready() const { return m_ready; }
+	const std::string& Why() const { return m_why; }   // why it isn't ready (for the log)
+	UINT Width() const { return m_W; }
+	UINT Height() const { return m_PH; }
+	bool Scaled() const { return m_scaled; }   // 2.141.9: the engine is smaller than the picture (e.g. 1080p for 4K)
+	double LastMs() const { return m_lastMs; }
+	double PostMs() const { return m_postN ? m_postSum / m_postN : -1.0; }   // 2.146.0: scale-up + still/cut passes, average GPU ms        // CUDA time of the last finished run, -1 not known
+
+	// Loads everything for pictures of w x h (the back buffer). False: m_why says why.
+	bool Init(ID3D11Device* dev, UINT w, UINT h)
+	{
+		Release();
+		m_why.clear();
+		if (!LoadLibs()) return false;
+		if (!LoadEngine()) return false;
+		// 2.141.9: an engine smaller than the picture (same shape): the two pictures are shrunk into
+		// it and the result is scaled back up (bilinear both ways)
+		m_picW = w; m_picH = h;
+		m_scaled = m_W != w;
+		m_PH = m_scaled ? (UINT)std::lround((double)h * (double)m_W / (double)w) : h;
+		if (m_W > w || m_H < m_PH || m_H - m_PH >= 64) { m_why = Fmt("engine is %ux%u, the picture %ux%u", m_W, m_H, w, h); return false; }
+		if (!MakeGpu(dev)) return false;
+		m_ready = true;
+		return true;
+	}
+
+	// The picture in between prev and cur (both SRVs of w x h), into out (a UAV of w x h).
+	bool Run(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* prev, ID3D11ShaderResourceView* cur, ID3D11UnorderedAccessView* out, float t = 0.5f)
+	{
+		if (!m_ready) return false;
+		// the time of the previous run (finished by now; never waits)
+		if (m_evPending && cudaEventQuery_(m_ev1) == 0) {
+			float ms = 0.0f;
+			if (cudaEventElapsedTime_(&ms, m_ev0, m_ev1) == 0) m_lastMs = ms;
+			m_evPending = false;
+		}
+		// 1. the two pictures into the model's input
+		{
+			ID3D11ShaderResourceView* srv[2] = { prev, cur };
+			ID3D11UnorderedAccessView* uav[1] = { m_inUav };
+			ID3D11Buffer* cb[1] = { m_cb };
+			ID3D11SamplerState* smp[1] = { m_smp };
+			ctx->CSSetShader(m_csPack, nullptr, 0);
+			ctx->CSSetSamplers(0, 1, smp);
+			ctx->CSSetShaderResources(0, 2, srv);
+			ctx->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+			ctx->CSSetConstantBuffers(0, 1, cb);
+			if (t != m_constT) m_constDone = false;   // 2.143.0: strength changed: write the t channel again
+			m_constT = t;
+			UpdateCb(ctx, m_constDone ? 0u : 1u, t);
+			ctx->Dispatch((m_W / 2 + 7) / 8, (m_H + 7) / 8, 1);
+			m_constDone = true;
+			ID3D11ShaderResourceView* nsrv[2] = {};
+			ID3D11UnorderedAccessView* nuav[1] = {};
+			ctx->CSSetShaderResources(0, 2, nsrv);
+			ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+		}
+		// 2.142.0: scene cut: how different the two pictures are (mean luma difference on a 256 x 144
+		// grid), summed on the GPU; the last pass uses it, so nothing waits
+		{
+			const UINT zero[4] = {};
+			ctx->ClearUnorderedAccessViewUint(m_diffUav, zero);
+			ID3D11ShaderResourceView* srv[2] = { prev, cur };
+			ID3D11UnorderedAccessView* uav[1] = { m_diffUav };
+			ID3D11SamplerState* smp[1] = { m_smp };
+			ctx->CSSetShader(m_csDiff, nullptr, 0);
+			ctx->CSSetShaderResources(0, 2, srv);
+			ctx->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+			ctx->CSSetSamplers(0, 1, smp);
+			ctx->Dispatch(256 / 16, 144 / 16, 1);
+			ID3D11ShaderResourceView* nsrv[2] = {};
+			ID3D11UnorderedAccessView* nuav[1] = {};
+			ctx->CSSetShaderResources(0, 2, nsrv);
+			ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+		}
+		ctx->Flush();
+		// 2. the model (CUDA, on the same GPU; mapping orders it after the D3D11 work above,
+		// unmapping orders the D3D11 work below after it)
+		void* res[2] = { m_inRes, m_outRes };
+		if (cudaGraphicsMapResources_(2, res, m_stream) != 0) { m_why = "map failed"; m_fails++; return false; }
+		void* pin = nullptr; void* pout = nullptr; size_t sz = 0;
+		bool ok = cudaGraphicsResourceGetMappedPointer_(&pin, &sz, m_inRes) == 0 && cudaGraphicsResourceGetMappedPointer_(&pout, &sz, m_outRes) == 0;
+		if (ok) ok = m_ctx->setTensorAddress(m_inName.c_str(), pin) && m_ctx->setTensorAddress(m_outName.c_str(), pout);
+		if (ok) {
+			cudaEventRecord_(m_ev0, m_stream);
+			ok = m_ctx->enqueueV3(m_stream);
+			cudaEventRecord_(m_ev1, m_stream);
+			m_evPending = ok;
+		}
+		cudaGraphicsUnmapResources_(2, res, m_stream);
+		if (!ok) { m_why = "enqueue failed"; m_fails++; return false; }
+		// 3. the model's output into the picture
+		{
+			ID3D11ShaderResourceView* srv[1] = { m_outSrv };
+			ID3D11UnorderedAccessView* uav[1] = { m_scaled ? m_smallUav.p : out };
+			ID3D11Buffer* cb[1] = { m_cb };
+			ctx->CSSetShader(m_csUnpack, nullptr, 0);
+			ctx->CSSetShaderResources(0, 1, srv);
+			ctx->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+			ctx->CSSetConstantBuffers(0, 1, cb);
+			ctx->Dispatch((m_W / 2 + 7) / 8, (m_PH + 7) / 8, 1);
+			ID3D11ShaderResourceView* nsrv[3] = {};
+			ID3D11UnorderedAccessView* nuav[1] = {};
+			QBegin(ctx);   // 2.146.0: GPU time of the scale-up and still/cut passes
+			if (m_scaled) {   // 2.141.9: back up to the picture's size
+				ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+				ID3D11ShaderResourceView* ssrv[3] = { m_smallSrv, prev, cur };   // 2.146.0: the real frames for their detail
+				ID3D11UnorderedAccessView* ouav[1] = { out };
+				ID3D11SamplerState* smp[1] = { m_smp };
+				ctx->CSSetShader(m_csUp, nullptr, 0);
+				ctx->CSSetShaderResources(0, 3, ssrv);
+				ctx->CSSetUnorderedAccessViews(0, 1, ouav, nullptr);
+				ctx->CSSetSamplers(0, 1, smp);
+				ctx->Dispatch((m_picW + 7) / 8, (m_picH + 7) / 8, 1);
+			}
+			ID3D11Buffer* ncb[1] = {};
+			ctx->CSSetShaderResources(0, 3, nsrv);
+			ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+			ctx->CSSetConstantBuffers(0, 1, ncb);
+			ctx->CSSetShader(nullptr, nullptr, 0);
+		}
+		// 2.142.0: at a scene cut the earlier picture again instead of a blend of two shots
+		{
+			ID3D11ShaderResourceView* srv[3] = { prev, nullptr, cur };   // 2.144.0: cur for still areas
+			ID3D11UnorderedAccessView* uav[2] = { out, m_diffUav };   // 2.145.0: the cut sum read and the still count added here
+			ctx->CSSetShader(m_csCut, nullptr, 0);
+			ctx->CSSetShaderResources(0, 3, srv);
+			ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
+			ID3D11Buffer* cb[1] = { m_cb };
+			ctx->CSSetConstantBuffers(0, 1, cb);
+			ctx->Dispatch((m_picW + 7) / 8, (m_picH + 7) / 8, 1);
+			ID3D11ShaderResourceView* nsrv[3] = {};
+			ID3D11UnorderedAccessView* nuav[2] = {};
+			ID3D11Buffer* ncb[1] = {};
+			ctx->CSSetShaderResources(0, 3, nsrv);
+			ctx->CSSetUnorderedAccessViews(0, 2, nuav, nullptr);
+			QEnd(ctx);
+			// counted for the log two runs later (never waiting): [0] the cut sum, [1] still pixels
+			ctx->CopyResource(m_diffStage[m_stageW], m_diffBuf);
+			m_stageW = (m_stageW + 1) % 3;
+			if (m_stageN < 3) m_stageN++;
+			if (m_stageN == 3) {
+				D3D11_MAPPED_SUBRESOURCE mm;
+				if (SUCCEEDED(ctx->Map(m_diffStage[m_stageW], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mm))) {
+					const UINT* v = (const UINT*)mm.pData;
+					if (v[0] > kCutSum) m_cuts++;
+					else if (m_picW && m_picH) { m_stillSum += 100.0 * v[1] / ((double)m_picW * m_picH); m_stillN++; }
+					ctx->Unmap(m_diffStage[m_stageW], 0);
+				}
+			}
+			ctx->CSSetConstantBuffers(0, 1, ncb);
+			ctx->CSSetShader(nullptr, nullptr, 0);
+		}
+		return true;
+	}
+
+	void Release()
+	{
+		m_ready = false;
+		if (m_inRes && cudaGraphicsUnregisterResource_) cudaGraphicsUnregisterResource_(m_inRes);
+		if (m_outRes && cudaGraphicsUnregisterResource_) cudaGraphicsUnregisterResource_(m_outRes);
+		m_inRes = m_outRes = nullptr;
+		if (m_ev0 && cudaEventDestroy_) cudaEventDestroy_(m_ev0);
+		if (m_ev1 && cudaEventDestroy_) cudaEventDestroy_(m_ev1);
+		m_ev0 = m_ev1 = nullptr;
+		if (m_stream && cudaStreamDestroy_) cudaStreamDestroy_(m_stream);
+		m_stream = nullptr;
+		delete m_ctx; m_ctx = nullptr;
+		delete m_engine; m_engine = nullptr;
+		delete m_runtime; m_runtime = nullptr;
+		m_inBuf.Release(); m_outBuf.Release(); m_inUav.Release(); m_outSrv.Release();
+		m_cb.Release(); m_csPack.Release(); m_csUnpack.Release();
+		for (int i = 0; i < 3; i++) { m_qDis[i].Release(); m_qT0[i].Release(); m_qT1[i].Release(); }
+		m_qOk = false; m_qW = 0; m_qN = 0; m_postSum = 0.0; m_postN = 0;
+		m_csUp.Release(); m_small.Release(); m_smallSrv.Release(); m_smallUav.Release(); m_smp.Release();
+		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release(); m_diffSrv.Release();
+		for (auto& t : m_diffStage) t.Release();
+		m_stageW = 0; m_stageN = 0; m_cuts = 0; m_stillSum = 0.0; m_stillN = 0;
+		m_constDone = false; m_evPending = false; m_lastMs = -1.0;
+	}
+
+	int Fails() const { return m_fails; }
+	// 2.142.0: scene cuts found (the in-between slot shows the earlier frame again)
+	unsigned Cuts() const { return m_cuts; }
+	double StillPct() const { return m_stillN ? m_stillSum / m_stillN : -1.0; }   // 2.145.0: average share of the picture kept real
+
+private:
+	class Logger : public nvinfer1::ILogger {
+	public:
+		std::string last;
+		void log(Severity s, const char* msg) noexcept override { if (s <= Severity::kWARNING && msg) last = msg; }
+	};
+
+	template <class... A> static std::string Fmt(const char* f, A... a) { char b[512]; snprintf(b, sizeof(b), f, a...); return b; }
+
+	static std::wstring Dir()
+	{
+		wchar_t p[MAX_PATH] = {};
+		DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH);
+		if (n == 0 || n >= MAX_PATH) return L"";
+		return std::wstring(p) + L"\\ClipGuard\\rife";
+	}
+
+	bool LoadLibs()
+	{
+		const std::wstring dir = Dir();
+		std::wstring trtDir;
+		if (FILE* f = _wfopen((dir + L"\\path.txt").c_str(), L"rb")) {
+			char line[1024] = {};
+			if (fgets(line, sizeof(line), f)) {
+				std::string s(line);
+				while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+				int wn = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+				if (wn > 0) { trtDir.resize(wn); MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &trtDir[0], wn); trtDir.resize(wn - 1); }
+			}
+			fclose(f);
+		}
+		if (trtDir.empty()) { m_why = "no %LOCALAPPDATA%\\ClipGuard\\rife\\path.txt (run Set up RIFE.bat)"; return false; }
+		// TensorRT loads more of its DLLs by name later: the folder goes in front of PATH (this process only)
+		{
+			std::vector<wchar_t> path(32768);
+			DWORD pn = GetEnvironmentVariableW(L"PATH", path.data(), (DWORD)path.size());
+			std::wstring np = trtDir + L";" + std::wstring(path.data(), pn < path.size() ? pn : 0);
+			SetEnvironmentVariableW(L"PATH", np.c_str());
+		}
+		// the CUDA runtime: cudart64_*.dll in that folder
+		std::wstring cudart;
+		WIN32_FIND_DATAW fd;
+		HANDLE h = FindFirstFileW((trtDir + L"\\cudart64_*.dll").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE) { cudart = trtDir + L"\\" + fd.cFileName; FindClose(h); }
+		if (cudart.empty()) { m_why = "no cudart64_*.dll in the TensorRT folder"; return false; }
+		const DWORD fl = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+		m_cudart = LoadLibraryExW(cudart.c_str(), nullptr, fl);
+		if (!m_cudart) { m_why = Fmt("can't load the CUDA runtime (error %lu)", GetLastError()); return false; }
+		bool ok = true;
+		auto get = [&](auto& fn, const char* name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(m_cudart, name)); if (!fn) { ok = false; m_why = std::string("CUDA runtime has no ") + name; } };
+		get(cudaD3D11GetDevice_, "cudaD3D11GetDevice");
+		get(cudaSetDevice_, "cudaSetDevice");
+		get(cudaStreamCreate_, "cudaStreamCreate");
+		get(cudaStreamDestroy_, "cudaStreamDestroy");
+		get(cudaGraphicsD3D11RegisterResource_, "cudaGraphicsD3D11RegisterResource");
+		get(cudaGraphicsUnregisterResource_, "cudaGraphicsUnregisterResource");
+		get(cudaGraphicsMapResources_, "cudaGraphicsMapResources");
+		get(cudaGraphicsUnmapResources_, "cudaGraphicsUnmapResources");
+		get(cudaGraphicsResourceGetMappedPointer_, "cudaGraphicsResourceGetMappedPointer");
+		get(cudaEventCreate_, "cudaEventCreate");
+		get(cudaEventDestroy_, "cudaEventDestroy");
+		get(cudaEventRecord_, "cudaEventRecord");
+		get(cudaEventQuery_, "cudaEventQuery");
+		get(cudaEventElapsedTime_, "cudaEventElapsedTime");
+		get(cudaGetErrorString_, "cudaGetErrorString");
+		if (!ok) return false;
+		m_nvinfer = LoadLibraryExW((trtDir + L"\\nvinfer_10.dll").c_str(), nullptr, fl);
+		if (!m_nvinfer) { m_why = Fmt("can't load nvinfer_10.dll (error %lu)", GetLastError()); return false; }
+		createRuntime_ = reinterpret_cast<void* (*)(void*, int32_t)>(GetProcAddress(m_nvinfer, "createInferRuntime_INTERNAL"));
+		if (!createRuntime_) { m_why = "nvinfer_10.dll has no createInferRuntime_INTERNAL"; return false; }
+		return true;
+	}
+
+	bool LoadEngine()
+	{
+		std::vector<char> data;
+		if (FILE* f = _wfopen((Dir() + L"\\rife.engine").c_str(), L"rb")) {
+			fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+			if (n > 0) { data.resize((size_t)n); if (fread(data.data(), 1, (size_t)n, f) != (size_t)n) data.clear(); }
+			fclose(f);
+		}
+		if (data.empty()) { m_why = "no %LOCALAPPDATA%\\ClipGuard\\rife\\rife.engine (run Set up RIFE.bat)"; return false; }
+		m_runtime = static_cast<nvinfer1::IRuntime*>(createRuntime_(&m_log, NV_TENSORRT_VERSION));
+		if (!m_runtime) { m_why = "TensorRT runtime not created: " + m_log.last; return false; }
+		m_engine = m_runtime->deserializeCudaEngine(data.data(), data.size());
+		if (!m_engine) { m_why = "engine not loaded (built by another TensorRT or for another GPU?): " + m_log.last; return false; }
+		for (int32_t i = 0; i < m_engine->getNbIOTensors(); i++) {
+			const char* nm = m_engine->getIOTensorName(i);
+			if (m_engine->getTensorIOMode(nm) == nvinfer1::TensorIOMode::kINPUT) m_inName = nm; else m_outName = nm;
+		}
+		const nvinfer1::Dims di = m_engine->getTensorShape(m_inName.c_str());
+		const nvinfer1::Dims dout = m_engine->getTensorShape(m_outName.c_str());
+		if (di.nbDims != 4 || di.d[1] != 11 || dout.nbDims != 4 || dout.d[1] != 3) { m_why = "engine's input / output isn't RIFE's (11 / 3 planes)"; return false; }
+		if (m_engine->getTensorDataType(m_inName.c_str()) != nvinfer1::DataType::kHALF || m_engine->getTensorDataType(m_outName.c_str()) != nvinfer1::DataType::kHALF) {
+			m_why = "engine's input / output isn't fp16 (build it with --inputIOFormats=fp16:chw --outputIOFormats=fp16:chw)"; return false;
+		}
+		if (m_engine->getTensorFormat(m_inName.c_str()) != nvinfer1::TensorFormat::kLINEAR || m_engine->getTensorFormat(m_outName.c_str()) != nvinfer1::TensorFormat::kLINEAR) {
+			m_why = "engine's input / output isn't planar (chw)"; return false;
+		}
+		m_H = (UINT)di.d[2]; m_W = (UINT)di.d[3];
+		if (m_H == 0 || m_W == 0 || (m_W & 1)) { m_why = "engine has no fixed size"; return false; }
+		m_ctx = m_engine->createExecutionContext();
+		if (!m_ctx) { m_why = "no execution context: " + m_log.last; return false; }
+		return true;
+	}
+
+	bool MakeGpu(ID3D11Device* dev)
+	{
+		// CUDA on the GPU the renderer draws with
+		CComQIPtr<IDXGIDevice> dxgiDev(dev);
+		CComPtr<IDXGIAdapter> ad;
+		int cudev = -1;
+		if (!dxgiDev || FAILED(dxgiDev->GetAdapter(&ad)) || cudaD3D11GetDevice_(&cudev, ad) != 0 || cudev < 0) { m_why = "this GPU isn't a CUDA device"; return false; }
+		if (cudaSetDevice_(cudev) != 0) { m_why = "cudaSetDevice failed"; return false; }
+		if (cudaStreamCreate_(&m_stream) != 0 || cudaEventCreate_(&m_ev0) != 0 || cudaEventCreate_(&m_ev1) != 0) { m_why = "no CUDA stream"; return false; }
+		// the shared buffers
+		const UINT plane = m_W * m_H;
+		auto makeBuf = [&](UINT bytes, CComPtr<ID3D11Buffer>& buf) -> bool {
+			D3D11_BUFFER_DESC bd = {};
+			bd.ByteWidth = bytes;
+			bd.Usage = D3D11_USAGE_DEFAULT;
+			bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+			return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &buf));
+		};
+		if (!makeBuf(plane * 11 * 2, m_inBuf) || !makeBuf(plane * 3 * 2, m_outBuf)) { m_why = "can't make the shared buffers (video memory?)"; return false; }
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+		ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		ud.Buffer.NumElements = plane * 11 * 2 / 4; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.Format = DXGI_FORMAT_R32_TYPELESS; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+		sd.BufferEx.NumElements = plane * 3 * 2 / 4; sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+		if (FAILED(dev->CreateUnorderedAccessView(m_inBuf, &ud, &m_inUav)) || FAILED(dev->CreateShaderResourceView(m_outBuf, &sd, &m_outSrv))) { m_why = "can't make the buffer views"; return false; }
+		if (cudaGraphicsD3D11RegisterResource_(&m_inRes, m_inBuf, 0) != 0 || cudaGraphicsD3D11RegisterResource_(&m_outRes, m_outBuf, 0) != 0) {
+			m_why = "CUDA can't use the D3D11 buffers"; return false;
+		}
+		// the shaders
+		CComPtr<ID3DBlob> b1, b2;
+		if (FAILED(CompileShader(kPack, nullptr, "cs_5_0", &b1)) || FAILED(dev->CreateComputeShader(b1->GetBufferPointer(), b1->GetBufferSize(), nullptr, &m_csPack))) { m_why = "pack shader failed"; return false; }
+		if (FAILED(CompileShader(kUnpack, nullptr, "cs_5_0", &b2)) || FAILED(dev->CreateComputeShader(b2->GetBufferPointer(), b2->GetBufferSize(), nullptr, &m_csUnpack))) { m_why = "unpack shader failed"; return false; }
+		// 2.141.9: the sampler (shrinking, scaling up) and, for a smaller engine, its picture and the scaling-up shader
+		D3D11_SAMPLER_DESC smd = {};
+		smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		smd.MaxLOD = D3D11_FLOAT32_MAX;
+		if (FAILED(dev->CreateSamplerState(&smd, &m_smp))) { m_why = "no sampler"; return false; }
+		if (m_scaled) {
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = m_W; td.Height = m_PH; td.MipLevels = 1; td.ArraySize = 1;
+			td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			CComPtr<ID3DBlob> b3;
+			if (FAILED(dev->CreateTexture2D(&td, nullptr, &m_small)) || FAILED(dev->CreateShaderResourceView(m_small, nullptr, &m_smallSrv)) ||
+				FAILED(dev->CreateUnorderedAccessView(m_small, nullptr, &m_smallUav))) { m_why = "can't make the small picture"; return false; }
+			if (FAILED(CompileShader(kUp, nullptr, "cs_5_0", &b3)) || FAILED(dev->CreateComputeShader(b3->GetBufferPointer(), b3->GetBufferSize(), nullptr, &m_csUp))) { m_why = "scale-up shader failed"; return false; }
+		}
+		// 2.142.0: the scene cut test: a 4-byte sum on the GPU, its shaders, and three read-back copies for the log
+		{
+			D3D11_BUFFER_DESC bd = {};
+			bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DEFAULT;
+			bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+			D3D11_UNORDERED_ACCESS_VIEW_DESC u = {}; u.Format = DXGI_FORMAT_R32_TYPELESS; u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; u.Buffer.NumElements = 4; u.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+			D3D11_SHADER_RESOURCE_VIEW_DESC v = {}; v.Format = DXGI_FORMAT_R32_TYPELESS; v.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX; v.BufferEx.NumElements = 4; v.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+			D3D11_BUFFER_DESC sd2 = {}; sd2.ByteWidth = 16; sd2.Usage = D3D11_USAGE_STAGING; sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			CComPtr<ID3DBlob> b4, b5;
+			const std::string cutSum = std::to_string(kCutSum);
+			const D3D_SHADER_MACRO cutDef[] = { { "CUTSUM", cutSum.c_str() }, { nullptr, nullptr } };
+			bool ok2 = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_diffBuf)) && SUCCEEDED(dev->CreateUnorderedAccessView(m_diffBuf, &u, &m_diffUav))
+				&& SUCCEEDED(dev->CreateShaderResourceView(m_diffBuf, &v, &m_diffSrv));
+			for (auto& t : m_diffStage) ok2 = ok2 && SUCCEEDED(dev->CreateBuffer(&sd2, nullptr, &t));
+			ok2 = ok2 && SUCCEEDED(CompileShader(kDiff, nullptr, "cs_5_0", &b4)) && SUCCEEDED(dev->CreateComputeShader(b4->GetBufferPointer(), b4->GetBufferSize(), nullptr, &m_csDiff))
+				&& SUCCEEDED(CompileShader(kCut, cutDef, "cs_5_0", &b5)) && SUCCEEDED(dev->CreateComputeShader(b5->GetBufferPointer(), b5->GetBufferSize(), nullptr, &m_csCut));
+			if (!ok2) { m_why = "scene cut test failed"; return false; }
+		}
+		{   // 2.146.0: timestamps for the passes after the model (optional: none, no time in the log)
+			D3D11_QUERY_DESC qd = {};
+			bool okq = true;
+			for (int i = 0; i < 3; i++) {
+				qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT; okq = okq && SUCCEEDED(dev->CreateQuery(&qd, &m_qDis[i]));
+				qd.Query = D3D11_QUERY_TIMESTAMP; okq = okq && SUCCEEDED(dev->CreateQuery(&qd, &m_qT0[i])) && SUCCEEDED(dev->CreateQuery(&qd, &m_qT1[i]));
+			}
+			m_qOk = okq;
+		}
+		D3D11_BUFFER_DESC cd = {};
+		cd.ByteWidth = 48; cd.Usage = D3D11_USAGE_DYNAMIC; cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		if (FAILED(dev->CreateBuffer(&cd, nullptr, &m_cb))) { m_why = "no constant buffer"; return false; }
+		return true;
+	}
+
+	void UpdateCb(ID3D11DeviceContext* ctx, UINT writeConst, float t)
+	{
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (FAILED(ctx->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+		struct { UINT W, H, PH, wc; float t, gx, gy; UINT sc; UINT picW, picH, p2, p3; } c = { m_W, m_H, m_PH, writeConst, t, 2.0f / (float)(m_W - 1), 2.0f / (float)(m_H - 1), m_scaled ? 1u : 0u, m_picW, m_picH, 0, 0 };
+		memcpy(m.pData, &c, sizeof(c));
+		ctx->Unmap(m_cb, 0);
+	}
+
+	// Two pixels per thread (fp16 pairs in one 32-bit word). Rows below the picture repeat its last row.
+	static constexpr const char* kPack = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> B : register(t1);
+SamplerState S : register(s0);
+RWByteAddressBuffer O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+uint P2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint x = id.x * 2, y = id.y;
+	if (x >= W || y >= H) return;
+	uint sy = min(y, PH - 1);
+	float3 a0, a1, b0, b1;
+	if (sc != 0) {   // shrunk: each engine pixel the average of its picture pixels (bilinear at their middle)
+		float2 u0 = float2((x + 0.5) / W, (sy + 0.5) / PH), u1 = float2((x + 1.5) / W, (sy + 0.5) / PH);
+		a0 = saturate(A.SampleLevel(S, u0, 0).rgb); a1 = saturate(A.SampleLevel(S, u1, 0).rgb);
+		b0 = saturate(B.SampleLevel(S, u0, 0).rgb); b1 = saturate(B.SampleLevel(S, u1, 0).rgb);
+	} else {
+		a0 = saturate(A.Load(int3(x, sy, 0)).rgb); a1 = saturate(A.Load(int3(x + 1, sy, 0)).rgb);
+		b0 = saturate(B.Load(int3(x, sy, 0)).rgb); b1 = saturate(B.Load(int3(x + 1, sy, 0)).rgb);
+	}
+	uint pb = W * H * 2, o = (y * W + x) * 2;
+	O.Store(o + 0 * pb, P2(a0.r, a1.r));
+	O.Store(o + 1 * pb, P2(a0.g, a1.g));
+	O.Store(o + 2 * pb, P2(a0.b, a1.b));
+	O.Store(o + 3 * pb, P2(b0.r, b1.r));
+	O.Store(o + 4 * pb, P2(b0.g, b1.g));
+	O.Store(o + 5 * pb, P2(b0.b, b1.b));
+	if (wc != 0) {
+		O.Store(o + 6 * pb, P2(t, t));
+		O.Store(o + 7 * pb, P2(x * gx - 1.0, (x + 1) * gx - 1.0));
+		O.Store(o + 8 * pb, P2(y * gy - 1.0, y * gy - 1.0));
+		O.Store(o + 9 * pb, P2(gx, gx));
+		O.Store(o + 10 * pb, P2(gy, gy));
+	}
+}
+)";
+
+	static constexpr const char* kUnpack = R"(
+ByteAddressBuffer I : register(t0);
+RWTexture2D<float4> O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint x = id.x * 2, y = id.y;
+	if (x >= W || y >= PH) return;
+	uint pb = W * H * 2, o = (y * W + x) * 2;
+	uint r = I.Load(o), g = I.Load(o + pb), b = I.Load(o + 2 * pb);
+	O[uint2(x, y)]     = float4(saturate(f16tof32(r & 0xffff)), saturate(f16tof32(g & 0xffff)), saturate(f16tof32(b & 0xffff)), 1.0);
+	O[uint2(x + 1, y)] = float4(saturate(f16tof32(r >> 16)), saturate(f16tof32(g >> 16)), saturate(f16tof32(b >> 16)), 1.0);
+}
+)";
+
+	// 2.141.9: the small picture scaled back up to the picture's size
+	// 2.146.0: Lanczos (2 lobes, 4 x 4) instead of bilinear, plus the fine detail the shrink lost,
+	// taken from the earlier real full-size frame (its own detail: itself minus itself shrunk and
+	// scaled up the same way); less of it where the two real frames differ (fast motion), where
+	// it would land in the wrong place.
+	static constexpr const char* kUp = R"(
+Texture2D<float4> I : register(t0);
+Texture2D<float4> A : register(t1);
+Texture2D<float4> B : register(t2);
+SamplerState S : register(s0);
+RWTexture2D<float4> O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+static const float kMoveLo = 0.02, kMoveHi = 0.08;   // detail full below, none above (starting values)
+float L2(float x)
+{
+	x = abs(x);
+	if (x < 1e-5) return 1.0;
+	if (x >= 2.0) return 0.0;
+	float px = 3.14159265 * x;
+	return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= picW || id.y >= picH) return;
+	float2 eng = float2(W, PH), k = eng / float2(picW, picH);
+	float2 s = (id.xy + 0.5) * k - 0.5, f = floor(s), fr = s - f;
+	float3 acc = 0, accA = 0;
+	float ws = 0;
+	[unroll] for (int j = -1; j <= 2; j++)
+	[unroll] for (int i = -1; i <= 2; i++) {
+		int2 q = clamp(int2(f) + int2(i, j), int2(0, 0), int2(W - 1, PH - 1));
+		float w = L2(i - fr.x) * L2(j - fr.y);
+		acc += w * I.Load(int3(q, 0)).rgb;
+		accA += w * saturate(A.SampleLevel(S, (q + 0.5) / eng, 0).rgb);   // the earlier frame shrunk as the engine got it
+		ws += w;
+	}
+	acc /= ws; accA /= ws;
+	float3 a = saturate(A.Load(int3(id.xy, 0)).rgb);
+	float2 u = (floor((id.xy + 0.5) * k) + 0.5) / eng;
+	float3 dm = abs(A.SampleLevel(S, u, 0).rgb - B.SampleLevel(S, u, 0).rgb);
+	float keep = 1.0 - saturate((max(dm.r, max(dm.g, dm.b)) - kMoveLo) / (kMoveHi - kMoveLo));
+	O[id.xy] = float4(saturate(acc + (a - accA) * keep), 1.0);
+}
+)";
+
+	// 2.142.0: scene cut. The mean luma difference of the two pictures (0..1, signal values) on a 256 x 144
+	// grid, x 1000 per sample, summed: a cut above kCutMean (a starting value, to be checked on films).
+	static constexpr float kCutMean = 0.10f;
+	static constexpr UINT kCutSum = (UINT)(kCutMean * 1000.0f * 256.0f * 144.0f);
+	static constexpr const char* kDiff = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> B : register(t1);
+SamplerState S : register(s0);
+RWByteAddressBuffer O : register(u0);
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	float2 u = float2((id.x + 0.5) / 256.0, (id.y + 0.5) / 144.0);
+	float3 w = float3(0.2627, 0.6780, 0.0593);
+	float d = abs(dot(saturate(A.SampleLevel(S, u, 0).rgb), w) - dot(saturate(B.SampleLevel(S, u, 0).rgb), w));
+	uint dummy;
+	O.InterlockedAdd(0, (uint)(d * 1000.0 + 0.5), dummy);
+}
+)";
+	static constexpr const char* kCut = R"(
+Texture2D<float4> P : register(t0);
+RWTexture2D<float4> O : register(u0);
+RWByteAddressBuffer D : register(u1);   // 2.145.0: [0] the cut sum, [1] still pixels (added here)
+groupshared uint gStill;
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+Texture2D<float4> N : register(t2);
+// 2.144.0: still areas (titles, words on screen): where the two real pictures are the same, the
+// real full-size pixels (their average) instead of RIFE's, which is made at the engine's size and
+// can drag still edges along with the motion behind them.
+// 2.145.0: each pixel on its own (2.144.0 also needed the 8 around it, so a letter's edge next to
+// moving picture kept RIFE's), and 0.03 (was 0.012) so grain doesn't count as movement.
+static const float kStill = 0.03;   // largest difference that counts as the same (a starting value)
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+	if (gi == 0) gStill = 0;
+	GroupMemoryBarrierWithGroupSync();
+	const bool cut = D.Load(0) > CUTSUM;
+	if (id.x < picW && id.y < picH) {
+		float3 a = P.Load(int3(id.xy, 0)).rgb;
+		if (cut) O[id.xy] = float4(a, 1.0);
+		else {
+			float3 b = N.Load(int3(id.xy, 0)).rgb, d = abs(a - b);
+			if (max(d.r, max(d.g, d.b)) <= kStill) { O[id.xy] = float4(0.5 * (a + b), 1.0); InterlockedAdd(gStill, 1); }
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0 && gStill != 0) D.InterlockedAdd(4, gStill);
+}
+)";
+	CComPtr<ID3D11ComputeShader> m_csDiff, m_csCut;
+	CComPtr<ID3D11Buffer> m_diffBuf, m_diffStage[3];
+	CComPtr<ID3D11UnorderedAccessView> m_diffUav;
+	CComPtr<ID3D11ShaderResourceView> m_diffSrv;
+	int m_stageW = 0, m_stageN = 0;
+	unsigned m_cuts = 0;
+	double m_stillSum = 0.0; unsigned m_stillN = 0;   // 2.145.0
+
+	Logger m_log;
+	std::string m_why;
+	bool m_ready = false, m_constDone = false, m_evPending = false;
+	UINT m_W = 0, m_H = 0, m_PH = 0;
+	UINT m_picW = 0, m_picH = 0;
+	bool m_scaled = false;
+	CComPtr<ID3D11Texture2D> m_small;
+	CComPtr<ID3D11ShaderResourceView> m_smallSrv;
+	CComPtr<ID3D11UnorderedAccessView> m_smallUav;
+	CComPtr<ID3D11ComputeShader> m_csUp;
+	// 2.146.0: GPU time of the passes after the model, read two runs later without waiting
+	CComPtr<ID3D11Query> m_qDis[3], m_qT0[3], m_qT1[3];
+	bool m_qOk = false; int m_qW = 0, m_qN = 0;
+	double m_postSum = 0.0; unsigned m_postN = 0;
+	void QBegin(ID3D11DeviceContext* ctx)
+	{
+		if (!m_qOk) return;
+		ctx->Begin(m_qDis[m_qW]);
+		ctx->End(m_qT0[m_qW]);
+	}
+	void QEnd(ID3D11DeviceContext* ctx)
+	{
+		if (!m_qOk) return;
+		ctx->End(m_qT1[m_qW]);
+		ctx->End(m_qDis[m_qW]);
+		m_qW = (m_qW + 1) % 3;
+		if (m_qN < 3) m_qN++;
+		if (m_qN < 3) return;
+		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+		UINT64 t0 = 0, t1 = 0;
+		if (ctx->GetData(m_qDis[m_qW], &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && !dj.Disjoint && dj.Frequency
+			&& ctx->GetData(m_qT0[m_qW], &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK
+			&& ctx->GetData(m_qT1[m_qW], &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && t1 >= t0) {
+			m_postSum += 1000.0 * (double)(t1 - t0) / (double)dj.Frequency; m_postN++;
+		}
+	}
+	CComPtr<ID3D11SamplerState> m_smp;
+	double m_lastMs = -1.0;
+	int m_fails = 0;
+	HMODULE m_cudart = nullptr, m_nvinfer = nullptr;
+	float m_constT = -1.0f;
+	nvinfer1::IRuntime* m_runtime = nullptr;
+	nvinfer1::ICudaEngine* m_engine = nullptr;
+	nvinfer1::IExecutionContext* m_ctx = nullptr;
+	std::string m_inName, m_outName;
+	cudaStream_t m_stream = nullptr;
+	cudaEvent_t m_ev0 = nullptr, m_ev1 = nullptr;
+	void* m_inRes = nullptr;
+	void* m_outRes = nullptr;
+	CComPtr<ID3D11Buffer> m_inBuf, m_outBuf, m_cb;
+	CComPtr<ID3D11UnorderedAccessView> m_inUav;
+	CComPtr<ID3D11ShaderResourceView> m_outSrv;
+	CComPtr<ID3D11ComputeShader> m_csPack, m_csUnpack;
+
+	// the CUDA runtime, loaded at run time (x64: one calling convention)
+	void* (*createRuntime_)(void*, int32_t) = nullptr;
+	int (*cudaD3D11GetDevice_)(int*, IDXGIAdapter*) = nullptr;
+	int (*cudaSetDevice_)(int) = nullptr;
+	int (*cudaStreamCreate_)(cudaStream_t*) = nullptr;
+	int (*cudaStreamDestroy_)(cudaStream_t) = nullptr;
+	int (*cudaGraphicsD3D11RegisterResource_)(void**, ID3D11Resource*, unsigned int) = nullptr;
+	int (*cudaGraphicsUnregisterResource_)(void*) = nullptr;
+	int (*cudaGraphicsMapResources_)(int, void**, cudaStream_t) = nullptr;
+	int (*cudaGraphicsUnmapResources_)(int, void**, cudaStream_t) = nullptr;
+	int (*cudaGraphicsResourceGetMappedPointer_)(void**, size_t*, void*) = nullptr;
+	int (*cudaEventCreate_)(cudaEvent_t*) = nullptr;
+	int (*cudaEventDestroy_)(cudaEvent_t) = nullptr;
+	int (*cudaEventRecord_)(cudaEvent_t, cudaStream_t) = nullptr;
+	int (*cudaEventQuery_)(cudaEvent_t) = nullptr;
+	int (*cudaEventElapsedTime_)(float*, cudaEvent_t, cudaEvent_t) = nullptr;
+	const char* (*cudaGetErrorString_)(int) = nullptr;
+};

@@ -938,6 +938,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_pFaceDownParams.Release();
 	m_MLDownsample.Release();
 	m_MLStaging.Release();
+	for (auto& t : m_MLStagingRing) t.Release();   // 2.141.5
 	m_MLDeliveredCurveOut.Release();
 	m_MLDeliveredPostGrade.Release();
 	m_FaceDownsample.Release();
@@ -3557,11 +3558,34 @@ void CDX11VideoProcessor::ExtractMLFeatures()
 	}
 
 	// 2) read back
-	m_pDeviceContext->CopyResource(m_MLStaging, m_MLDownsample);
-
+	// 2.141.5: with RIFE on, this Map waited for all the GPU's queued work (RIFE and two presents),
+	// 45 ms a frame (2.141.4 log), so every second frame missed its refresh. Then the copy goes
+	// into a ring of three and the one made two frames ago is read without waiting; not ready:
+	// the features stay as they were. Without RIFE: unchanged.
+	ID3D11Texture2D* stag = m_MLStaging;
 	D3D11_MAPPED_SUBRESOURCE mr = {};
-	if (FAILED(m_pDeviceContext->Map(m_MLStaging, 0, D3D11_MAP_READ, 0, &mr))) {
-		return;
+	if (m_rifeAim && m_rife.Ready()) {
+		if (!m_MLStagingRing[0]) {
+			D3D11_TEXTURE2D_DESC sd;
+			m_MLStaging->GetDesc(&sd);
+			for (auto& t : m_MLStagingRing) if (FAILED(m_pDevice->CreateTexture2D(&sd, nullptr, &t))) { for (auto& r : m_MLStagingRing) r.Release(); break; }
+			m_MLRingW = 0; m_MLRingN = 0;
+		}
+		if (m_MLStagingRing[0]) {
+			m_pDeviceContext->CopyResource(m_MLStagingRing[m_MLRingW], m_MLDownsample);
+			m_MLRingW = (m_MLRingW + 1) % 3;
+			if (m_MLRingN < 3) m_MLRingN++;
+			if (m_MLRingN < 3) return;   // nothing two frames old yet
+			stag = m_MLStagingRing[m_MLRingW];   // the oldest: copied two frames ago
+			if (FAILED(m_pDeviceContext->Map(stag, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mr))) return;   // not ready: keep the last
+		}
+	}
+	if (stag == m_MLStaging) {
+		m_MLRingN = 0;
+		m_pDeviceContext->CopyResource(m_MLStaging, m_MLDownsample);
+		if (FAILED(m_pDeviceContext->Map(m_MLStaging, 0, D3D11_MAP_READ, 0, &mr))) {
+			return;
+		}
 	}
 
 	// WHICH COLOUR SPACE IS THE SAMPLED TEXTURE IN?
@@ -3594,7 +3618,7 @@ void CDX11VideoProcessor::ExtractMLFeatures()
 	// distribution from features[3..8] is deliberate: those six percentiles exclude the
 	// lower half, which is where the delivered mean is actually made.
 	BuildMLFeatures((const uint16_t*)mr.pData, (int)(mr.RowPitch / sizeof(uint16_t)), m_MLFeatures, domain, &m_MLBarDetected, &m_MLRawTexture, &m_MLPeakPq995, &m_MLActiveFrac, &m_MLMeanNitsRaw, m_MLQuantiles);
-	m_pDeviceContext->Unmap(m_MLStaging, 0);
+	m_pDeviceContext->Unmap(stag, 0);   // 2.141.5
 
 	if (m_bMLDebug && m_pMLDebugFile) {
 		fwprintf(m_pMLDebugFile, L"EXTRACT frame=%llu raw_tex=%.4f avg=%.4f maxscl=%.4f\n",
@@ -5535,7 +5559,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = bHdrOutput ? 6 : 2;
+			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1)) ? 6 : 2;   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -5564,7 +5588,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = bHdrOutput ? 6 : 2;
+			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1)) ? 6 : 2;   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -7024,11 +7048,19 @@ void CDX11VideoProcessor::FrameLockStop()
 // SyncFrameToStreamTime is skipped then).
 bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field)
 {
-	const bool want = FrameLockOn() && !LatencyLive() && field == 1 && !m_bDoubleFrames && frameStartTime != INVALID_TIME
+	// 2.147.0: with RIFE on, also while capturing (the Video Processor's latency is measured then)
+	const bool rifeOn = m_view.magic == 0x56574543 && m_view.rife >= 1;
+	const bool latBlock = LatencyLive() && !rifeOn;
+	const bool want = FrameLockOn() && !latBlock && field == 1 && !m_bDoubleFrames && frameStartTime != INVALID_TIME
 		&& m_pFilter->m_filterState == State_Running && m_rtAvgTimePerFrame > 0;
 	if (!want) {
 		if (m_flUsed) { m_flUsed = false; m_flTarget = 0; m_flOffValid = false; }
-		if (!FrameLockOn() || LatencyLive()) FrameLockStop();
+		if (!FrameLockOn() || latBlock) FrameLockStop();
+		if (rifeOn && field == 1) {   // 2.147.0: why not, for the log (RIFE needs frame lock)
+			const wchar_t* why = !FrameLockOn() ? L"Frame lock setting off" : m_bDoubleFrames ? L"double frames" : frameStartTime == INVALID_TIME ? L"frames have no time"
+				: m_pFilter->m_filterState != State_Running ? L"not running" : m_rtAvgTimePerFrame <= 0 ? L"frame rate not known" : L"?";
+			m_ClipGuard.SetFrameLockLine(std::format(L"off with RIFE on: {}{}", why, LatencyLive() ? L" (capture)" : L""));
+		}
 		return false;
 	}
 	FrameLockStart();
@@ -7046,6 +7078,7 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 	const LONGLONG durQ = (LONGLONG)((double)m_rtAvgTimePerFrame * (double)f / 10000000.0);
 	const LONGLONG N = (durQ + P / 2) / P;   // refreshes per frame
 	if (N < 1 || N > 4) return false;
+	m_flN = (int)N;   // 2.141.0
 	auto snap = [&](LONGLONG x) -> LONGLONG {
 		const double k = std::floor((double)(x - V) / (double)P + 0.5);
 		return V + (LONGLONG)(k * (double)P);
@@ -7058,14 +7091,17 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 	// was held, then shifted back: about one correction a second.
 	LONGLONG tgt;
 	m_flEvent = 0;
+	// 2.141.1: with RIFE the frame is ready about 17 ms later (the renderer waits for CUDA), so
+	// it's aimed two refreshes later (2.141.0: one, and most frames missed it: a hold, then a shift)
+	const LONGLONG extra = m_rifeAim ? 2 * P : 0;
 	if (!m_flUsed || m_flTarget == 0 || T - m_flTarget > 8 * P || m_flTarget - T > 8 * P) {
-		tgt = std::max(snap(T + P), kMin);   // (re)start: the refresh one after the frame's time
+		tgt = std::max(snap(T + P + extra), kMin);   // (re)start: the refresh one after the frame's time (2.141.1: three with RIFE)
 		m_flEvent = 3;
 	} else {
 		tgt = snap(m_flTarget + N * P);   // the steady rhythm
 		if (tgt < kMin) {
 			tgt = kMin; m_flHolds++; m_flEvent = 1;    // can't make it: one frame stays up a refresh longer
-		} else if (tgt - T > P * 5 / 2 && tgt - P >= kMin) {
+		} else if (tgt - T > P * 5 / 2 + extra && tgt - P >= kMin) {
 			tgt -= P; m_flShifts++; m_flEvent = 2;     // drifted far behind: one frame a refresh shorter
 		}
 	}
@@ -7082,6 +7118,13 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 			const LONGLONG ms = left * 1000 / f;
 			if (ms >= 2) Sleep((DWORD)(ms - 1)); else YieldProcessor();
 		}
+	}
+	if ((m_flFrames % 24) == 0) {   // 1.2.3: for the log, with RIFE
+		m_ClipGuard.SetFrameLockLine(std::format(L"on{}, refresh {:.3f} ms, {} refreshes per frame, frames={} holds={} shifts={}{}",
+			LatencyLive() ? L" (capture)" : L"", (double)P * 1000.0 / (double)f, N, m_flFrames, m_flHolds, m_flShifts,
+			(m_view.magic == 0x56574543 && m_view.rife >= 1)
+				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms engine={}x{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.Width(), m_rife.Height()) : std::wstring(L", RIFE not ready"))
+				: std::wstring()));
 	}
 	return true;
 }
@@ -8045,18 +8088,41 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	uint64_t tick3 = GetPreciseTick();
 	m_RenderStats.paintticks = tick3 - tick1;
 
+	// 1.2.3: RIFE 24p -> 48p. The picture in between the last frame and this one is shown
+	// on this frame's first refresh, this frame on its second (the frame lock aims later
+	// to leave RIFE its time).
+	bool rifeMid = false;
+	m_rifeAim = field == 1 && RifeWanted();
+	if (m_rifeAim) {
+		rifeMid = RifePrepare(pBackBuffer, frameStartTime);
+	}
+	else RifeReset();
+
 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
 		hr = m_pDXGIOutput->WaitForVBlank();
 		DLogIf(FAILED(hr), L"WaitForVBlank failed with error {}", HR2Str(hr));
 	}
 
 	// 1.2.1: frame lock (file playback), else the old timing
-	if (!FrameLockWait(frameStartTime, field) && m_bAdjustPresentTime) {
+	const bool locked = FrameLockWait(frameStartTime, field);
+	if (!locked && m_bAdjustPresentTime) {
 		SyncFrameToStreamTime(frameStartTime);
 	}
 
 	g_bPresent = true;
-	hr = m_pDXGISwapChain1->Present(1, 0);
+	if (rifeMid && locked && m_flN == 2) {
+		m_pDeviceContext->CopyResource(pBackBuffer, m_rifeMid);
+		hr = m_pDXGISwapChain1->Present(1, 0);   // the picture in between: this refresh
+		CComPtr<ID3D11Texture2D> pNext;
+		if (SUCCEEDED(hr) && SUCCEEDED(m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pNext)))) {
+			m_pDeviceContext->CopyResource(pNext, m_rifeTex[m_rifeCur]);
+			hr = m_pDXGISwapChain1->Present(1, 0);   // this frame: the next refresh
+		}
+		m_rifeMade++;
+	} else {
+		if (rifeMid) m_rifeNot++;
+		hr = m_pDXGISwapChain1->Present(1, 0);
+	}
 	g_bPresent = false;
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
@@ -9151,6 +9217,84 @@ void CDX11VideoProcessor::ApplyAnamorphic()
 		m_srcRectAna = m_srcRect;
 		if (!m_videoRectOrig.IsRectEmpty() && m_videoRect != m_videoRectOrig) { m_videoRect = m_videoRectOrig; UpdateRenderRect(); UpdateTexures(); }
 	}
+}
+
+// 2.141.0 (test): RIFE 24p -> 48p, switched on in the Media Player; files only (the frame lock),
+// two refreshes per frame (23.976 at 47.952 Hz), playing.
+bool CDX11VideoProcessor::RifeWanted() const
+{
+	return m_view.magic == 0x56574543 && m_view.rife >= 1 && FrameLockOn() && !m_bDoubleFrames   // 2.147.0: capture too
+		&& m_pFilter->m_filterState == State_Running && (m_flN == 2 || m_flN == 0);
+}
+
+// Keeps this frame's finished picture and makes the one in between it and the last frame.
+// True when that one is ready (m_rifeMid).
+bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime)
+{
+	if (!pBackBuffer) return false;
+	D3D11_TEXTURE2D_DESC bd;
+	pBackBuffer->GetDesc(&bd);
+	if (bd.Format != DXGI_FORMAT_R10G10B10A2_UNORM || bd.SampleDesc.Count != 1) {
+		if (!m_rifeTried) { m_rifeTried = true; m_pFilter->LogLine("renderer: RIFE off: needs 10-bit output (format %d)", (int)bd.Format); }
+		return false;
+	}
+	if (bd.Width != m_rifeW || bd.Height != m_rifeH) {
+		m_rifeW = bd.Width; m_rifeH = bd.Height;
+		m_rifeTried = false;
+		m_rifeTex[0].Release(); m_rifeTex[1].Release(); m_rifeSrv[0].Release(); m_rifeSrv[1].Release();
+		m_rifeMid.Release(); m_rifeMidUav.Release();
+		RifeReset();
+	}
+	if (!m_rifeTried) {
+		m_rifeTried = true;
+		const bool ok = m_rife.Init(m_pDevice, bd.Width, bd.Height);
+		if (ok) {
+			D3D11_TEXTURE2D_DESC td = bd;
+			td.MipLevels = 1; td.ArraySize = 1; td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0; td.MiscFlags = 0;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			bool made = true;
+			for (int i = 0; i < 2 && made; i++) {
+				made = SUCCEEDED(m_pDevice->CreateTexture2D(&td, nullptr, &m_rifeTex[i])) && SUCCEEDED(m_pDevice->CreateShaderResourceView(m_rifeTex[i], nullptr, &m_rifeSrv[i]));
+			}
+			td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+			made = made && SUCCEEDED(m_pDevice->CreateTexture2D(&td, nullptr, &m_rifeMid)) && SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_rifeMid, nullptr, &m_rifeMidUav));
+			if (!made) { m_rife.Release(); m_pFilter->LogLine("renderer: RIFE off: can't make the picture textures"); }
+			else {
+				m_pFilter->LogLine("renderer: RIFE ready, %ux%u, engine %ux%u%s", bd.Width, bd.Height, m_rife.Width(), m_rife.Height(), m_rife.Scaled() ? " (scaled)" : "");
+				// 2.141.7: two presents a frame. The 2.141.6 log: the presents blocked 15 + 36 ms a frame
+				// (frames 61 ms instead of 42: a hold every second frame). Present waits when more than
+				// the frame latency (default 3) are queued; with RIFE it's raised.
+				CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
+				UINT before = 0;
+				if (dxgi1) {
+					dxgi1->GetMaximumFrameLatency(&before);
+					const HRESULT hrL = dxgi1->SetMaximumFrameLatency(6);
+					UINT after = 0; dxgi1->GetMaximumFrameLatency(&after);
+					m_pFilter->LogLine("renderer: RIFE frame latency %u -> %u (hr 0x%08X)", before, after, (unsigned)hrL);
+					m_rifeLat = after;
+				}
+			}
+		} else {
+			m_pFilter->LogLine("renderer: RIFE off: %s", m_rife.Why().c_str());
+		}
+	}
+	if (!m_rife.Ready()) return false;
+	// this frame's picture into the free slot; the frame before it must be the one just before
+	// (not after a seek or a skipped frame)
+	const int slot = m_rifeHavePrev ? 1 - m_rifeCur : m_rifeCur;
+	m_pDeviceContext->CopyResource(m_rifeTex[slot], pBackBuffer);
+	const REFERENCE_TIME dur = m_rtAvgTimePerFrame;
+	const bool follows = m_rifeHavePrev && m_rifeLastT != INVALID_TIME && frameStartTime != INVALID_TIME && dur > 0
+		&& std::abs(frameStartTime - m_rifeLastT - dur) < dur / 2;
+	bool made = false;
+	if (follows) {
+		made = m_rife.Run(m_pDeviceContext, m_rifeSrv[m_rifeCur], m_rifeSrv[slot], m_rifeMidUav, 0.005f * (float)std::min(m_view.rife, 100));   // 2.144.0: strength 1-100% = t up to 0.5
+		if (!made && m_rife.Fails() == 1) m_pFilter->LogLine("renderer: RIFE run failed: %s", m_rife.Why().c_str());
+	}
+	m_rifeCur = slot;
+	m_rifeHavePrev = true;
+	m_rifeLastT = frameStartTime;
+	return made;
 }
 
 void CDX11VideoProcessor::ReleaseGeometry()
@@ -12080,6 +12224,11 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 			if (m_flUsed && m_flPeriod > 0) {
 				LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
 				g.items.push_back({ std::format(L"Frame lock: refresh {:.3f} ms, {} holds, {} shifts", (double)m_flPeriod * 1000.0 / (double)fq.QuadPart, m_flHolds, m_flShifts), 0 });
+			}
+			// 2.141.0 (test): RIFE 24p -> 48p
+			if (m_view.magic == 0x56574543 && m_view.rife >= 1) {
+				if (!m_rife.Ready()) g.items.push_back({ m_rifeTried ? L"RIFE 48p: off (see log)" : L"RIFE 48p: waiting (23.976 film at 47.952 Hz, frame lock)", 2 });
+				else g.items.push_back({ std::format(L"RIFE 48p {}%: {} made, {} not shown, GPU {:.1f} ms", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.LastMs()), m_rifeNot ? 2 : 0 });
 			}
 			// 2.109.0: ClipBit (Detail and Grain for low-bitrate 4K films)
 			if (m_view.magic == 0x56574543 && m_view.cbMode > 0) {

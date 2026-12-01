@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "RifeTrt.h"   // 2.141.0
+
 #include <DXGI1_2.h>
 #include <dxva2api.h>
 #include <dxgi1_5.h>
@@ -341,6 +343,8 @@ private:
 	// Zion ML feature extraction (Phase 1: AUTO gamma)
 	CComPtr<ID3D11Texture2D> m_MLDownsample;   // 256x144 R16_UNORM luma cache
 	CComPtr<ID3D11Texture2D> m_MLStaging;      // CPU-readable copy
+	CComPtr<ID3D11Texture2D> m_MLStagingRing[3];   // 2.141.5: with RIFE, read-backs two frames old (never waiting)
+	unsigned m_MLRingW = 0, m_MLRingN = 0;
 	CComPtr<ID3D11PixelShader> m_pPSMLDownsample;
 
 	// DELIVERED-frame instrument (debug-gated, see BuildRenderedLumaStats). The
@@ -969,8 +973,25 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi; };   // 2.120.0: the Media Player's theme (0x00RRGGBB), themeOn 1 = set   // 2.118.1: chromaCg 3 KrigBilateral (Video Processor with the lens)   // 2.117.0: anaMem: this film's shape remembered by the player (x1000, 0 none)   // 2.115.0: lensUp 0 Standard, 1 Neural 2x first, 2 Lightweight   // 2.114.0: ravu 1 RAVU-Zoom-AR for upscales, ssimDown 1 SSimDownscaler for downscales   // 2.111.0: chromaCg 0 Unplugged's choice, 1 JointBilateral, 2 CfL   // 2.109.0: ClipBit state (0 off, 1 on, 2 on for this film), bitrate, setting   // 2.107.0: detail, grain 0-100
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife; };   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
+	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
+	RifeTrt m_rife;
+	bool m_rifeTried = false;           // Init was tried for this size (m_rife.Why() says why not)
+	UINT m_rifeW = 0, m_rifeH = 0;
+	CComPtr<ID3D11Texture2D> m_rifeTex[2], m_rifeMid;   // the last two finished pictures, the one in between
+	CComPtr<ID3D11ShaderResourceView> m_rifeSrv[2];
+	CComPtr<ID3D11UnorderedAccessView> m_rifeMidUav;
+	int m_rifeCur = 0;                  // which of the two holds this frame's picture
+	bool m_rifeHavePrev = false;        // the other one holds the frame before it
+	REFERENCE_TIME m_rifeLastT = INVALID_TIME;
+	bool m_rifeAim = false;             // the frame lock aims later (time for RIFE)
+	unsigned m_rifeMade = 0, m_rifeNot = 0;
+	int m_flN = 0;                      // refreshes per frame (frame lock)
+	UINT m_rifeLat = 0;                 // the device's frame latency set with RIFE
+	bool RifeWanted() const;
+	bool RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime);
+	void RifeReset() { m_rifeHavePrev = false; m_rifeLastT = INVALID_TIME; }
 	const volatile ViewShared* m_pView = nullptr;
 	ULONGLONG m_viewRetry = 0;
 	ViewShared m_view = {};
