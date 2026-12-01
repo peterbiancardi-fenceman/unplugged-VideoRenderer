@@ -989,6 +989,8 @@ private:
 	unsigned m_rifeMade = 0, m_rifeNot = 0;
 	int m_flN = 0;                      // refreshes per frame (frame lock)
 	UINT m_rifeLat = 0;                 // the device's frame latency set with RIFE
+	UINT m_rifeLatBefore = 0;           // 1.2.4: the frame latency before RIFE, put back when it's turned off
+	static bool RifeSetUp();            // 1.2.4: rife.engine is there (the swap chain gets RIFE's buffers)
 	bool RifeWanted() const;
 	bool RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime);
 	void RifeReset() { m_rifeHavePrev = false; m_rifeLastT = INVALID_TIME; }

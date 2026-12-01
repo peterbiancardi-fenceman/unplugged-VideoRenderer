@@ -5559,7 +5559,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1)) ? 6 : 2;   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
+			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1) || RifeSetUp()) ? 6 : 2;   // 1.2.4: also when RIFE is set up, so turning it on mid-film has them   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -5588,7 +5588,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1)) ? 6 : 2;   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
+			desc1.BufferCount = (bHdrOutput || (m_view.magic == 0x56574543 && m_view.rife >= 1) || RifeSetUp()) ? 6 : 2;   // 1.2.4: also when RIFE is set up, so turning it on mid-film has them   // 2.141.3: 6 with RIFE (two presents per frame; 3 in 2.141.2 still waited)
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -8096,7 +8096,16 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	if (m_rifeAim) {
 		rifeMid = RifePrepare(pBackBuffer, frameStartTime);
 	}
-	else RifeReset();
+	else {
+		RifeReset();
+		// 1.2.4: RIFE turned off: the frame latency back to what it was
+		if (m_rifeLat != 0 && !(m_view.magic == 0x56574543 && m_view.rife >= 1)) {
+			CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
+			if (dxgi1) dxgi1->SetMaximumFrameLatency(m_rifeLatBefore);
+			m_pFilter->LogLine("renderer: RIFE off: frame latency back to %u", m_rifeLatBefore);
+			m_rifeLat = 0;
+		}
+	}
 
 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
 		hr = m_pDXGIOutput->WaitForVBlank();
@@ -9221,6 +9230,17 @@ void CDX11VideoProcessor::ApplyAnamorphic()
 
 // 2.141.0 (test): RIFE 24p -> 48p, switched on in the Media Player; files only (the frame lock),
 // two refreshes per frame (23.976 at 47.952 Hz), playing.
+bool CDX11VideoProcessor::RifeSetUp()
+{
+	static int known = -1;   // looked at once
+	if (known < 0) {
+		wchar_t buf[MAX_PATH] = {};
+		const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+		known = (n > 0 && n < MAX_PATH && GetFileAttributesW((std::wstring(buf) + L"\\ClipGuard\\rife\\rife.engine").c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+	}
+	return known == 1;
+}
+
 bool CDX11VideoProcessor::RifeWanted() const
 {
 	return m_view.magic == 0x56574543 && m_view.rife >= 1 && FrameLockOn() && !m_bDoubleFrames   // 2.147.0: capture too
@@ -9244,6 +9264,11 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 		m_rifeTex[0].Release(); m_rifeTex[1].Release(); m_rifeSrv[0].Release(); m_rifeSrv[1].Release();
 		m_rifeMid.Release(); m_rifeMidUav.Release();
 		RifeReset();
+		if (m_rifeLat != 0) {   // 1.2.4: back to what it was, then set again for the new size
+			CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
+			if (dxgi1) dxgi1->SetMaximumFrameLatency(m_rifeLatBefore);
+			m_rifeLat = 0;
+		}
 	}
 	if (!m_rifeTried) {
 		m_rifeTried = true;
@@ -9261,24 +9286,33 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 			if (!made) { m_rife.Release(); m_pFilter->LogLine("renderer: RIFE off: can't make the picture textures"); }
 			else {
 				m_pFilter->LogLine("renderer: RIFE ready, %ux%u, engine %ux%u%s", bd.Width, bd.Height, m_rife.Width(), m_rife.Height(), m_rife.Scaled() ? " (scaled)" : "");
-				// 2.141.7: two presents a frame. The 2.141.6 log: the presents blocked 15 + 36 ms a frame
-				// (frames 61 ms instead of 42: a hold every second frame). Present waits when more than
-				// the frame latency (default 3) are queued; with RIFE it's raised.
-				CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
-				UINT before = 0;
-				if (dxgi1) {
-					dxgi1->GetMaximumFrameLatency(&before);
-					const HRESULT hrL = dxgi1->SetMaximumFrameLatency(6);
-					UINT after = 0; dxgi1->GetMaximumFrameLatency(&after);
-					m_pFilter->LogLine("renderer: RIFE frame latency %u -> %u (hr 0x%08X)", before, after, (unsigned)hrL);
-					m_rifeLat = after;
-				}
 			}
 		} else {
 			m_pFilter->LogLine("renderer: RIFE off: %s", m_rife.Why().c_str());
 		}
 	}
 	if (!m_rife.Ready()) return false;
+	// 2.141.7: two presents a frame. The 2.141.6 log: the presents blocked 15 + 36 ms a frame
+	// (frames 61 ms instead of 42: a hold every second frame). Present waits when more than the
+	// frame latency (default 3) are queued; with RIFE it's raised (1.2.4: and put back when off).
+	if (m_rifeLat == 0) {
+		CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
+		if (dxgi1) {
+			UINT before = 0, after = 0;
+			dxgi1->GetMaximumFrameLatency(&before);
+			const HRESULT hrL = dxgi1->SetMaximumFrameLatency(6);
+			dxgi1->GetMaximumFrameLatency(&after);
+			m_pFilter->LogLine("renderer: RIFE frame latency %u -> %u (hr 0x%08X)", before, after, (unsigned)hrL);
+			m_rifeLatBefore = before ? before : 3;
+			m_rifeLat = after ? after : 6;
+		}
+	}
+	// 1.2.4: a run that keeps failing (e.g. a driver error) turns RIFE off for this picture size
+	if (m_rife.Fails() >= 30) {
+		m_pFilter->LogLine("renderer: RIFE off: %d runs failed (%s)", m_rife.Fails(), m_rife.Why().c_str());
+		m_rife.Release();
+		return false;
+	}
 	// this frame's picture into the free slot; the frame before it must be the one just before
 	// (not after a seek or a skipped frame)
 	const int slot = m_rifeHavePrev ? 1 - m_rifeCur : m_rifeCur;

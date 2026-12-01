@@ -1,18 +1,17 @@
-// ClipGuard 2.141.0 (test): RIFE v4.6 frame interpolation with NVIDIA TensorRT, on the finished
+// ClipGuard: RIFE v4.6 frame interpolation (24p -> 48p) with NVIDIA TensorRT, on the finished
 // picture (the swap chain's back buffer, ClipGuard and everything else already drawn).
 //
-// Nothing of NVIDIA's is shipped with the renderer. The TensorRT runtime (nvinfer_10.dll) and the
-// CUDA runtime (cudart64_*.dll) are loaded from the folder named in
-//   %LOCALAPPDATA%\ClipGuard\rife\path.txt
-// and the engine (RIFE v4.6, motion worked out at half size, built for this GPU by trtexec) is
-//   %LOCALAPPDATA%\ClipGuard\rife\rife.engine
-// Both are made by "Set up RIFE.bat" from the RIFE TensorRT test folder.
+// Nothing of NVIDIA's is shipped. The TensorRT runtime (nvinfer_10.dll) and the CUDA runtime
+// (cudart64_*.dll) are loaded from the folder named in %LOCALAPPDATA%\ClipGuard\rife\path.txt,
+// and the engine (RIFE v4.6, built for this GPU, normally 1920 x 1088) is
+// %LOCALAPPDATA%\ClipGuard\rife\rife.engine. Both are made by "Set up RIFE.bat".
 //
 // The model's input (1 x 11 x H x W, fp16, H x W a multiple of 64): the two pictures (RGB 0..1),
-// the time between them (0.5), and four helper planes (vs-mlrt's RIFE form: the x and y grids
-// from -1 to 1 and their steps). Its output: the picture in between (1 x 3 x H x W, fp16).
-// The pictures go in and out through two D3D11 buffers shared with CUDA, packed and unpacked
-// by two compute shaders, so nothing leaves the GPU.
+// the time between them (the strength: 0.05 to 0.5), and four helper planes (vs-mlrt's RIFE form:
+// the x and y grids from -1 to 1 and their steps). Its output: the new picture (1 x 3 x H x W,
+// fp16). The pictures go in and out through two D3D11 buffers shared with CUDA. After the model:
+// the scale-up to the picture's size (Lanczos, plus the real frame's fine detail), then the
+// scene-cut and still-area pass. Nothing leaves the GPU.
 
 #pragma once
 
@@ -44,6 +43,7 @@ public:
 	{
 		Release();
 		m_why.clear();
+		m_fails = 0;   // 1.2.4
 		if (!LoadLibs()) return false;
 		if (!LoadEngine()) return false;
 		// 2.141.9: an engine smaller than the picture (same shape): the two pictures are shrunk into
@@ -206,7 +206,7 @@ public:
 		for (int i = 0; i < 3; i++) { m_qDis[i].Release(); m_qT0[i].Release(); m_qT1[i].Release(); }
 		m_qOk = false; m_qW = 0; m_qN = 0; m_postSum = 0.0; m_postN = 0;
 		m_csUp.Release(); m_small.Release(); m_smallSrv.Release(); m_smallUav.Release(); m_smp.Release();
-		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release(); m_diffSrv.Release();
+		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release();
 		for (auto& t : m_diffStage) t.Release();
 		m_stageW = 0; m_stageN = 0; m_cuts = 0; m_stillSum = 0.0; m_stillN = 0;
 		m_constDone = false; m_evPending = false; m_lastMs = -1.0;
@@ -379,13 +379,11 @@ private:
 			bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DEFAULT;
 			bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 			D3D11_UNORDERED_ACCESS_VIEW_DESC u = {}; u.Format = DXGI_FORMAT_R32_TYPELESS; u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; u.Buffer.NumElements = 4; u.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-			D3D11_SHADER_RESOURCE_VIEW_DESC v = {}; v.Format = DXGI_FORMAT_R32_TYPELESS; v.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX; v.BufferEx.NumElements = 4; v.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
 			D3D11_BUFFER_DESC sd2 = {}; sd2.ByteWidth = 16; sd2.Usage = D3D11_USAGE_STAGING; sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 			CComPtr<ID3DBlob> b4, b5;
 			const std::string cutSum = std::to_string(kCutSum);
 			const D3D_SHADER_MACRO cutDef[] = { { "CUTSUM", cutSum.c_str() }, { nullptr, nullptr } };
-			bool ok2 = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_diffBuf)) && SUCCEEDED(dev->CreateUnorderedAccessView(m_diffBuf, &u, &m_diffUav))
-				&& SUCCEEDED(dev->CreateShaderResourceView(m_diffBuf, &v, &m_diffSrv));
+			bool ok2 = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_diffBuf)) && SUCCEEDED(dev->CreateUnorderedAccessView(m_diffBuf, &u, &m_diffUav));
 			for (auto& t : m_diffStage) ok2 = ok2 && SUCCEEDED(dev->CreateBuffer(&sd2, nullptr, &t));
 			ok2 = ok2 && SUCCEEDED(CompileShader(kDiff, nullptr, "cs_5_0", &b4)) && SUCCEEDED(dev->CreateComputeShader(b4->GetBufferPointer(), b4->GetBufferSize(), nullptr, &m_csDiff))
 				&& SUCCEEDED(CompileShader(kCut, cutDef, "cs_5_0", &b5)) && SUCCEEDED(dev->CreateComputeShader(b5->GetBufferPointer(), b5->GetBufferSize(), nullptr, &m_csCut));
@@ -570,7 +568,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 	CComPtr<ID3D11ComputeShader> m_csDiff, m_csCut;
 	CComPtr<ID3D11Buffer> m_diffBuf, m_diffStage[3];
 	CComPtr<ID3D11UnorderedAccessView> m_diffUav;
-	CComPtr<ID3D11ShaderResourceView> m_diffSrv;
 	int m_stageW = 0, m_stageN = 0;
 	unsigned m_cuts = 0;
 	double m_stillSum = 0.0; unsigned m_stillN = 0;   // 2.145.0
