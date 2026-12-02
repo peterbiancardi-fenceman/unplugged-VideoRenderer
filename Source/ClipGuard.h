@@ -1205,7 +1205,7 @@ public:
 		const bool on = m_s.enabled && m_rampL < 0.995f;
 		m_rampCeil = on ? std::pow(m_rampL, 1.0f / kRampGamma) : 1.0f;
 		m_rampKnee = on ? kRampKnee * m_rampCeil : 1.0f;
-		m_rampKeep = (on && m_rampRising) ? m_dblePs : 2.0f;
+		m_rampKeep = 2.0f;   // 1.2.5: the keep-band off (it switched on and off with every small rise of the modelled laser: flicker in white areas)
 	}
 	bool TitanMode() const { return m_s.projector == 1 || m_s.projector == 3; }
 	// 2.49.0: a measured projector model replaces the Guard and Hot spot rules (2.51.2: the Titan only; the Valerion model was removed).
