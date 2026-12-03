@@ -21,7 +21,64 @@ cbuffer PS_CONSTANTS : register(b0)
     float  outGamma;         // ClipGuard 2.88.1: 0 = as is (gamma 2.2), 1 = re-encode for 2.4, 2 = for BT.1886
     float  outBlack;         // ClipGuard 2.88.1: BT.1886 black, relative to white
     float2 pad0;
+    // ClipGuard 1.3.0: gamut mapping to the projector's measured primaries, just before
+    // a LUT built without its own edge fade. gmM: BT.2020 linear -> projector linear
+    // (Bradford D65 -> the projector's white), gmI: back. gmY: the projector's luminance
+    // weights. gmOn 0 = off.
+    float  gmOn;
+    float  gmGamma;          // the gamma the LUT reads its input with (2.4 / 2.2)
+    float  gmKnee;           // where compression starts (fraction of the projector's edge)
+    float  gmPad;
+    float4 gmM0, gmM1, gmM2;
+    float4 gmI0, gmI1, gmI2;
+    float4 gmY;
 };
+
+// how far along gray + s*d the box [0,1]^3 reaches (s of the edge)
+float BoxReach(float3 g, float3 d)
+{
+    float s = 1e6;
+    [unroll] for (int i = 0; i < 3; i++) {
+        if (d[i] > 1e-6) s = min(s, (1.0 - g[i]) / d[i]);
+        else if (d[i] < -1e-6) s = min(s, g[i] / -d[i]);
+    }
+    return max(s, 0.0);
+}
+
+// ClipGuard 1.3.0: BT.2020 colours the projector can't show are pulled in towards grey of
+// the same luminance (the projector's own), along a straight line in linear light, so the
+// hue holds. The BT.2020 edge in that direction lands on the projector's edge; colours
+// inside up to gmKnee of the edge are untouched, the rest is compressed smoothly (slope 1
+// at the knee). The edge includes the top: a saturated colour too bright for the
+// projector's primary is desaturated to fit, keeping its luminance (colour volume).
+float3 GamutMap(float3 v)
+{
+    float3 c2 = pow(saturate(v), gmGamma);
+    float3 c = float3(dot(gmM0.xyz, c2), dot(gmM1.xyz, c2), dot(gmM2.xyz, c2));
+    float Y = saturate(dot(gmY.xyz, c));
+    if (Y <= 1e-6) return v;
+    float3 g = Y.xxx;
+    float3 d = c - g;
+    float sP = BoxReach(g, d);        // projector's edge
+    if (sP >= 1.0) return v;          // inside: no change
+    float s2 = max(BoxReach(g, c2 - g), 1.0);   // BT.2020's edge (the same line: white and grey map to themselves)
+    float r = 1.0 / max(sP, 1e-6);    // where the colour is, in units of the projector's edge
+    float rmax = s2 * r;              // where BT.2020's edge is
+    float t = gmKnee;
+    float D = rmax - t, E = 1.0 - t;
+    float r2;
+    if (r <= t) r2 = r;
+    else if (D <= E + 1e-5) r2 = min(r, 1.0);
+    else {
+        float a = D * E / (D - E);    // Reinhard knee: slope 1 at t, rmax -> 1
+        float x = r - t;
+        r2 = t + x / (1.0 + x / a);
+    }
+    r2 = min(r2, 1.0);
+    float3 o = saturate(g + d * (r2 / r));
+    float3 o2 = float3(dot(gmI0.xyz, o), dot(gmI1.xyz, o), dot(gmI2.xyz, o));
+    return pow(saturate(o2), 1.0 / gmGamma);
+}
 
 struct PS_INPUT
 {
@@ -60,6 +117,7 @@ float4 main(PS_INPUT input) : SV_Target
         float s = (n - 1.0) / n;      // grid scale
         float o = 0.5 / n;            // half-texel so 0.0 and 1.0 hit the corners
         float3 rgb = pixel.rgb;
+        if (gmOn > 0.5 && cubeLutMode > 2.5) rgb = GamutMap(rgb);   // 1.3.0
 
         if (cubeLutMode < 1.5) {
             // GAMMA ONLY. The cube's neutral diagonal is its tone response; take

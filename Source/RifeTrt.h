@@ -21,6 +21,7 @@
 #include <vector>
 #include <cstdio>
 #include <cmath>
+#include <functional>
 #include "trt/NvInfer.h"
 
 HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppShaderBlob);
@@ -58,7 +59,11 @@ public:
 	}
 
 	// The picture in between prev and cur (both SRVs of w x h), into out (a UAV of w x h).
-	bool Run(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* prev, ID3D11ShaderResourceView* cur, ID3D11UnorderedAccessView* out, float t = 0.5f)
+	// 1.3.0: an upscaler for the made frame (src -> rtv at the picture's size), e.g. RAVU-Zoom-AR;
+	// nullptr: Lanczos in the scale-up pass.
+	using UpFn = std::function<bool(ID3D11ShaderResourceView* src, ID3D11RenderTargetView* rtv)>;
+	const wchar_t* UpName() const { return m_upUsed ? L"RAVU" : L"Lanczos"; }
+	bool Run(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* prev, ID3D11ShaderResourceView* cur, ID3D11UnorderedAccessView* out, float t = 0.5f, const UpFn* up = nullptr)
 	{
 		if (!m_ready) return false;
 		// the time of the previous run (finished by now; never waits)
@@ -135,7 +140,43 @@ public:
 			ID3D11ShaderResourceView* nsrv[3] = {};
 			ID3D11UnorderedAccessView* nuav[1] = {};
 			QBegin(ctx);   // 2.146.0: GPU time of the scale-up and still/cut passes
-			if (m_scaled) {   // 2.141.9: back up to the picture's size
+			bool upDone = false;
+			if (m_scaled && up && *up && MakeBig(ctx)) {   // 1.3.0: the chosen upscaler, the real frame's detail the same way
+				ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+				ctx->CSSetShaderResources(0, 1, nsrv);
+				{   // the earlier frame shrunk as the engine got it
+					ID3D11ShaderResourceView* dsrv[1] = { prev };
+					ID3D11UnorderedAccessView* duav[1] = { m_smallPrevUav };
+					ID3D11Buffer* dcb[1] = { m_cb };
+					ID3D11SamplerState* smp[1] = { m_smp };
+					ctx->CSSetShader(m_csDown, nullptr, 0);
+					ctx->CSSetShaderResources(0, 1, dsrv);
+					ctx->CSSetUnorderedAccessViews(0, 1, duav, nullptr);
+					ctx->CSSetConstantBuffers(0, 1, dcb);
+					ctx->CSSetSamplers(0, 1, smp);
+					ctx->Dispatch((m_W + 7) / 8, (m_PH + 7) / 8, 1);
+					ctx->CSSetShaderResources(0, 1, nsrv);
+					ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+					ctx->CSSetShader(nullptr, nullptr, 0);
+				}
+				if ((*up)(m_smallSrv, m_bigRtv[0]) && (*up)(m_smallPrevSrv, m_bigRtv[1])) {
+					ID3D11ShaderResourceView* usrv[4] = { m_bigSrv[0], prev, cur, m_bigSrv[1] };
+					ID3D11UnorderedAccessView* ouav[1] = { out };
+					ID3D11Buffer* ucb[1] = { m_cb };
+					ID3D11SamplerState* smp[1] = { m_smp };
+					ctx->CSSetShader(m_csUpR, nullptr, 0);
+					ctx->CSSetShaderResources(0, 4, usrv);
+					ctx->CSSetUnorderedAccessViews(0, 1, ouav, nullptr);
+					ctx->CSSetConstantBuffers(0, 1, ucb);
+					ctx->CSSetSamplers(0, 1, smp);
+					ctx->Dispatch((m_picW + 7) / 8, (m_picH + 7) / 8, 1);
+					ID3D11ShaderResourceView* n4[4] = {};
+					ctx->CSSetShaderResources(0, 4, n4);
+					upDone = true;
+				}
+			}
+			m_upUsed = upDone;
+			if (m_scaled && !upDone) {   // 2.141.9: back up to the picture's size
 				ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
 				ID3D11ShaderResourceView* ssrv[3] = { m_smallSrv, prev, cur };   // 2.146.0: the real frames for their detail
 				ID3D11UnorderedAccessView* ouav[1] = { out };
@@ -205,6 +246,9 @@ public:
 		m_cb.Release(); m_csPack.Release(); m_csUnpack.Release();
 		for (int i = 0; i < 3; i++) { m_qDis[i].Release(); m_qT0[i].Release(); m_qT1[i].Release(); }
 		m_qOk = false; m_qW = 0; m_qN = 0; m_postSum = 0.0; m_postN = 0;
+		m_csDown.Release(); m_csUpR.Release(); m_smallPrev.Release(); m_smallPrevSrv.Release(); m_smallPrevUav.Release();
+		for (int i = 0; i < 2; i++) { m_big[i].Release(); m_bigSrv[i].Release(); m_bigRtv[i].Release(); }
+		m_bigTried = false; m_upUsed = false;
 		m_csUp.Release(); m_small.Release(); m_smallSrv.Release(); m_smallUav.Release(); m_smp.Release();
 		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release();
 		for (auto& t : m_diffStage) t.Release();
@@ -474,6 +518,42 @@ void main(uint3 id : SV_DispatchThreadID)
 	// taken from the earlier real full-size frame (its own detail: itself minus itself shrunk and
 	// scaled up the same way); less of it where the two real frames differ (fast motion), where
 	// it would land in the wrong place.
+	// 1.3.0: the earlier frame shrunk to the engine's size (as the pack pass samples it)
+	static constexpr const char* kDown = R"(
+Texture2D<float4> A : register(t0);
+SamplerState S : register(s0);
+RWTexture2D<float4> O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= W || id.y >= PH) return;
+	O[id.xy] = float4(saturate(A.SampleLevel(S, (id.xy + 0.5) / float2(W, PH), 0).rgb), 1.0);
+}
+)";
+	// 1.3.0: the made frame scaled up by the chosen upscaler (G), plus the earlier real frame's
+	// own detail (itself minus itself shrunk and scaled up the same way, GA), less where it moves
+	static constexpr const char* kUpR = R"(
+Texture2D<float4> G : register(t0);
+Texture2D<float4> A : register(t1);
+Texture2D<float4> B : register(t2);
+Texture2D<float4> GA : register(t3);
+SamplerState S : register(s0);
+RWTexture2D<float4> O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+static const float kMoveLo = 0.02, kMoveHi = 0.08;
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= picW || id.y >= picH) return;
+	float2 eng = float2(W, PH), k = eng / float2(picW, picH);
+	float3 a = saturate(A.Load(int3(id.xy, 0)).rgb);
+	float2 u = (floor((id.xy + 0.5) * k) + 0.5) / eng;
+	float3 dm = abs(A.SampleLevel(S, u, 0).rgb - B.SampleLevel(S, u, 0).rgb);
+	float keep = 1.0 - saturate((max(dm.r, max(dm.g, dm.b)) - kMoveLo) / (kMoveHi - kMoveLo));
+	O[id.xy] = float4(saturate(G.Load(int3(id.xy, 0)).rgb + (a - GA.Load(int3(id.xy, 0)).rgb) * keep), 1.0);
+}
+)";
 	static constexpr const char* kUp = R"(
 Texture2D<float4> I : register(t0);
 Texture2D<float4> A : register(t1);
@@ -582,6 +662,36 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 	CComPtr<ID3D11ShaderResourceView> m_smallSrv;
 	CComPtr<ID3D11UnorderedAccessView> m_smallUav;
 	CComPtr<ID3D11ComputeShader> m_csUp;
+	// 1.3.0: for an upscaler other than Lanczos: the earlier frame shrunk, both scaled up (RTVs)
+	CComPtr<ID3D11ComputeShader> m_csDown, m_csUpR;
+	CComPtr<ID3D11Texture2D> m_smallPrev, m_big[2];
+	CComPtr<ID3D11ShaderResourceView> m_smallPrevSrv, m_bigSrv[2];
+	CComPtr<ID3D11UnorderedAccessView> m_smallPrevUav;
+	CComPtr<ID3D11RenderTargetView> m_bigRtv[2];
+	bool m_bigTried = false, m_upUsed = false;
+	bool MakeBig(ID3D11DeviceContext* ctx)
+	{
+		if (m_bigRtv[1]) return true;
+		if (m_bigTried) return false;
+		m_bigTried = true;
+		CComPtr<ID3D11Device> dev;
+		ctx->GetDevice(&dev);
+		if (!dev) return false;
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = m_W; td.Height = m_PH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &m_smallPrev)) && SUCCEEDED(dev->CreateShaderResourceView(m_smallPrev, nullptr, &m_smallPrevSrv))
+			&& SUCCEEDED(dev->CreateUnorderedAccessView(m_smallPrev, nullptr, &m_smallPrevUav));
+		td.Width = m_picW; td.Height = m_picH; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+		for (int i = 0; i < 2 && ok; i++)
+			ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &m_big[i])) && SUCCEEDED(dev->CreateShaderResourceView(m_big[i], nullptr, &m_bigSrv[i]))
+				&& SUCCEEDED(dev->CreateRenderTargetView(m_big[i], nullptr, &m_bigRtv[i]));
+		CComPtr<ID3DBlob> b1, b2;
+		ok = ok && SUCCEEDED(CompileShader(kDown, nullptr, "cs_5_0", &b1)) && SUCCEEDED(dev->CreateComputeShader(b1->GetBufferPointer(), b1->GetBufferSize(), nullptr, &m_csDown))
+			&& SUCCEEDED(CompileShader(kUpR, nullptr, "cs_5_0", &b2)) && SUCCEEDED(dev->CreateComputeShader(b2->GetBufferPointer(), b2->GetBufferSize(), nullptr, &m_csUpR));
+		if (!ok) { for (int i = 0; i < 2; i++) { m_big[i].Release(); m_bigSrv[i].Release(); m_bigRtv[i].Release(); } }
+		return ok;
+	}
 	// 2.146.0: GPU time of the passes after the model, read two runs later without waiting
 	CComPtr<ID3D11Query> m_qDis[3], m_qT0[3], m_qT1[3];
 	bool m_qOk = false; int m_qW = 0, m_qN = 0;

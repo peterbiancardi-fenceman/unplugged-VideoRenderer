@@ -5385,7 +5385,9 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
 	// 8 floats: [0..1] dither coord scale, [2] cube LUT enabled, [3] cube LUT size,
 	// [4] dither active. Grew from 4 when the display LUT moved into this pass.
 	// 2.88.1: 12 floats: [8] output gamma (0 = as is, 1 = 2.4, 2 = BT.1886), [9] BT.1886 black.
-	BufferDesc = { sizeof(FLOAT) * 12, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+	// 1.3.0: 44 floats: [12..15] gamut mapping on, gamma, knee, pad; [16..27] the matrix to the
+	// projector's primaries (3 float4 rows), [28..39] back, [40..43] the projector's luminance weights.
+	BufferDesc = { sizeof(FLOAT) * 44, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
 	EXECUTE_ASSERT(S_OK == m_pDevice->CreateBuffer(&BufferDesc, nullptr, &m_pFinalPassConstantBuffer));
 
 	BufferDesc = { sizeof(PS_EXTSHADER_CONSTANTS), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
@@ -7123,7 +7125,7 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 		m_ClipGuard.SetFrameLockLine(std::format(L"on{}, refresh {:.3f} ms, {} refreshes per frame, frames={} holds={} shifts={}{}",
 			LatencyLive() ? L" (capture)" : L"", (double)P * 1000.0 / (double)f, N, m_flFrames, m_flHolds, m_flShifts,
 			(m_view.magic == 0x56574543 && m_view.rife >= 1)
-				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms engine={}x{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.Width(), m_rife.Height()) : std::wstring(L", RIFE not ready"))
+				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height()) : std::wstring(L", RIFE not ready"))
 				: std::wstring()));
 	}
 	return true;
@@ -8891,7 +8893,7 @@ HRESULT CDX11VideoProcessor::FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRen
 		ditherOff[0] = (float)((m_DitherSeed >> 8) % dither_size) / dither_size;
 		ditherOff[1] = (float)((m_DitherSeed >> 20) % dither_size) / dither_size;
 	}
-	const FLOAT constants[12] = {
+	FLOAT constants[44] = {
 		(float)Tex.desc.Width / dither_size, (float)Tex.desc.Height / dither_size,
 		m_bCubeLutEnabled ? 1.0f : 0.0f, (float)m_iCubeLutSize,
 		m_bDitherActive ? 1.0f : 0.0f,
@@ -8901,6 +8903,25 @@ HRESULT CDX11VideoProcessor::FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRen
 		1.0f / 2000.0f,                                             // BT.1886 black: 2000:1
 		0.0f, 0.0f
 	};
+	// 1.3.0: gamut mapping to the projector's measured primaries, before a LUT built without
+	// its edge fade. The player sends it only for such a LUT; here: the output in the LUT's space, full 3D.
+	m_bGamutMapOn = m_view.gmOn == 1 && m_bCubeLutEnabled && m_iCubeLutMode == 3 && m_iOutputGamut == (m_view.gmSpace == 0 ? 0 : 1)   // 1.3.0: BT.709 too
+		&& m_view.gmGamma > 1.5f && m_view.gmGamma < 3.0f;
+	if (m_bGamutMapOn) {
+		constants[12] = 1.0f;
+		constants[13] = m_view.gmGamma;
+		constants[14] = 0.80f;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++) {
+				constants[16 + r * 4 + c] = m_view.gmM[r * 3 + c];
+				constants[28 + r * 4 + c] = m_view.gmI[r * 3 + c];
+			}
+		for (int c = 0; c < 3; c++) constants[40 + c] = m_view.gmY[c];
+	}
+	if (m_bGamutMapOn != m_bGamutMapLogged) {
+		m_bGamutMapLogged = m_bGamutMapOn;
+		m_pFilter->LogLine("renderer: gamut mapping to the projector's primaries %s (gamma %.2f)", m_bGamutMapOn ? "on" : "off", m_view.gmGamma);
+	}
 	D3D11_MAPPED_SUBRESOURCE mr;
 	hr = m_pDeviceContext->Map(m_pFinalPassConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mr);
 	if (FAILED(hr)) {
@@ -9060,21 +9081,33 @@ float Jinc(float x)
 	const float px = 3.14159265 * x;
 	return 2.0 * J1(px) / px;
 }
+// 1.3.0: where the warp shrinks the picture the filter is widened to match (as a proper
+// downscale: no shimmer or moire there), up to 2x; and the result is dithered to the back
+// buffer's bits (8 or 10), since it is drawn again from the finished, already dithered frame.
+cbuffer CB : register(b0) { float4 P[6]; float4 prm; };
+float Hash(float2 q)
+{
+	return frac(sin(dot(q, float2(12.9898, 78.233))) * 43758.5453);
+}
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
 	uint w, h;
 	tex.GetDimensions(w, h);
-	const float2 p = uv * float2(w, h) - 0.5;
+	const float2 wh = float2(w, h);
+	const float2 p = uv * wh - 0.5;
 	const float2 base = floor(p);
 	const float2 f = p - base;
 	const float R = 3.2383154841662362, BLUR = 0.9812505644269356, WZ = 1.2196698912665045;
+	// the source pixels one screen pixel covers: above 1 the picture is shrunk there
+	const float sc = clamp(max(length(ddx(uv * wh)), length(ddy(uv * wh))), 1.0, 2.0);
+	const int rr = (int)ceil(R * sc);
 	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
 	float wsum = 0.0;
 	float4 lo = float4(1e9, 1e9, 1e9, 1e9), hi = float4(-1e9, -1e9, -1e9, -1e9);
-	[loop] for (int y = -3; y <= 4; y++) {
-		[loop] for (int x = -3; x <= 4; x++) {
+	[loop] for (int y = -rr + 1; y <= rr; y++) {
+		[loop] for (int x = -rr + 1; x <= rr; x++) {
 			const float2 o = float2((float)x, (float)y) - f;
-			const float d = length(o);
+			const float d = length(o) / sc;
 			if (d >= R) continue;
 			const int2 cc = clamp(int2(base) + int2(x, y), int2(0, 0), int2((int)w - 1, (int)h - 1));
 			const float4 t = tex.Load(int3(cc, 0));
@@ -9086,6 +9119,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 	}
 	float4 c = sum / max(wsum, 1e-6);
 	c = lerp(c, clamp(c, lo, hi), 0.8);   // anti-ringing: no halos past the nearby pixels
+	if (prm.z > 0.0) {   // triangular dither, one step of the output's bits, a new pattern each frame
+		const float2 q = pos.xy + prm.w * float2(37.0, 17.0);
+		const float n = Hash(q) + Hash(q + float2(19.19, 47.47)) - 1.0;
+		c.rgb = saturate(c.rgb + n / prm.z);
+	}
 	return c;
 }
 )";
@@ -9322,7 +9360,38 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 		&& std::abs(frameStartTime - m_rifeLastT - dur) < dur / 2;
 	bool made = false;
 	if (follows) {
-		made = m_rife.Run(m_pDeviceContext, m_rifeSrv[m_rifeCur], m_rifeSrv[slot], m_rifeMidUav, 0.005f * (float)std::min(m_view.rife, 100));   // 2.144.0: strength 1-100% = t up to 0.5
+		// 1.3.0: RIFE upscale RAVU-Zoom-AR (setting), else Lanczos
+		RifeTrt::UpFn upFn;
+		if (m_view.rifeUp == 1) {
+			m_Ravu.Request();
+			if (m_Ravu.Ready(m_pDevice)) {
+				const UINT ew = m_rife.Width(), eh = m_rife.Height(), pw = bd.Width, ph = bd.Height;
+				upFn = [this, ew, eh, pw, ph](ID3D11ShaderResourceView* src, ID3D11RenderTargetView* rtv) -> bool {
+					if (FAILED(FillVertexBuffer(m_pDeviceContext, m_pVertexBuffer, ew, eh, CRect(0, 0, ew, eh), 0, false))) return false;
+					const UINT stride = sizeof(VERTEX), offset = 0;
+					auto draw = [&](ID3D11RenderTargetView* r, const D3D11_VIEWPORT& vp, ID3D11PixelShader* ps, ID3D11ShaderResourceView* const* srvs, UINT nSrv, ID3D11Buffer* cb, ID3D11SamplerState* samp) {
+						m_pDeviceContext->OMSetRenderTargets(1, &r, nullptr);
+						m_pDeviceContext->RSSetViewports(1, &vp);
+						m_pDeviceContext->OMSetBlendState(nullptr, nullptr, D3D11_DEFAULT_SAMPLE_MASK);
+						m_pDeviceContext->IASetInputLayout(m_pVSimpleInputLayout);
+						m_pDeviceContext->VSSetShader(m_pVS_Simple, nullptr, 0);
+						m_pDeviceContext->PSSetShader(ps, nullptr, 0);
+						m_pDeviceContext->PSSetShaderResources(0, nSrv, srvs);
+						ID3D11SamplerState* sm = samp ? samp : m_pSamplerLinear.p;
+						m_pDeviceContext->PSSetSamplers(0, 1, &sm);
+						m_pDeviceContext->PSSetConstantBuffers(0, 1, &cb);
+						m_pDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+						m_pDeviceContext->IASetVertexBuffers(0, 1, &m_pVertexBuffer.p, &stride, &offset);
+						m_pDeviceContext->Draw(4, 0);
+						ID3D11ShaderResourceView* none[4] = {};
+						m_pDeviceContext->PSSetShaderResources(0, 4, none);
+						m_pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+					};
+					return SUCCEEDED(m_Ravu.Run(m_pDeviceContext, src, CRect(0, 0, ew, eh), rtv, CRect(0, 0, pw, ph), draw));
+				};
+			}
+		}
+		made = m_rife.Run(m_pDeviceContext, m_rifeSrv[m_rifeCur], m_rifeSrv[slot], m_rifeMidUav, 0.005f * (float)std::min(m_view.rife, 100), upFn ? &upFn : nullptr);   // 2.144.0: strength 1-100% = t up to 0.5
 		if (!made && m_rife.Fails() == 1) m_pFilter->LogLine("renderer: RIFE run failed: %s", m_rife.Why().c_str());
 	}
 	m_rifeCur = slot;
@@ -9402,6 +9471,9 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 	for (int i = 0; i < 24; i++) cbd.pt[i] = (float)m_view.pt[i] / 10000.0f;
 	const UINT NX = 48, NY = 27;
 	cbd.prm[0] = (float)NX; cbd.prm[1] = (float)NY;
+	// 1.3.0: the dither step: 10-bit or 8-bit back buffer (0: none)
+	cbd.prm[2] = (d.Format == DXGI_FORMAT_R10G10B10A2_UNORM) ? 1023.0f : (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) ? 255.0f : 0.0f;
+	cbd.prm[3] = (float)(m_geoFrame++ & 255);
 	ctx->UpdateSubresource(m_pCBGeo, 0, nullptr, &cbd, 0, 0);
 	const D3D11_VIEWPORT vp = { 0.0f, 0.0f, (FLOAT)d.Width, (FLOAT)d.Height, 0.0f, 1.0f };
 	ctx->RSSetViewports(1, &vp);
@@ -9414,6 +9486,8 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 	ID3D11Buffer* cb = m_pCBGeo;
 	ctx->VSSetConstantBuffers(0, 1, &cb);
 	ctx->PSSetShader(m_pPSGeo, nullptr, 0);
+	ID3D11Buffer* oPSCB = nullptr; ctx->PSGetConstantBuffers(0, 1, &oPSCB);   // 1.3.0: the PS reads it too
+	ctx->PSSetConstantBuffers(0, 1, &cb);
 	ID3D11ShaderResourceView* srv = m_pGeoSRV;
 	ctx->PSSetShaderResources(0, 1, &srv);
 	ID3D11SamplerState* smp = m_pSamplerLinear;
@@ -9426,6 +9500,7 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 	ctx->IASetInputLayout(oIL); ctx->IASetPrimitiveTopology(oTop);
 	ctx->VSSetShader(oVS, nullptr, 0); ctx->PSSetShader(oPS, nullptr, 0);
 	ctx->VSSetConstantBuffers(0, 1, &oCB); ctx->PSSetShaderResources(0, 1, &oSRV); ctx->PSSetSamplers(0, 1, &oSamp);
+	ctx->PSSetConstantBuffers(0, 1, &oPSCB); if (oPSCB) oPSCB->Release();
 	ctx->RSSetState(oRS); if (nVP) ctx->RSSetViewports(1, &oVP);
 	ctx->OMSetBlendState(oBS, oBF, oSM);
 	if (oIL) oIL->Release(); if (oVS) oVS->Release(); if (oPS) oPS->Release(); if (oCB) oCB->Release();
@@ -12047,6 +12122,7 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 		struct InfoBadge { std::wstring t; bool hot; std::wstring wide; };   // wide: widest text it can show, so it keeps one width
 		std::vector<InfoGroup> groups;
 		std::vector<InfoBadge> left, right;
+		std::vector<InfoItem> playback;   // 1.3.0: drawn rate, frame lock, RIFE, ClipBit, load: under HDR
 
 		const bool bHDRsrc = SourceIsHDR();
 		const bool bPQsrc = m_decExFmt.VideoTransferFunction == MFVideoTransFunc_2084;
@@ -12246,30 +12322,31 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 					: (pq || (src2020 && m_iOutputGamut == 1)) ? L"Gamut BT.2020"
 					: L"Gamut BT.709";
 				g.items.push_back({ gm, 0 });
+				if (m_bGamutMapOn) g.items.push_back({ L"Gamut mapped to the projector's primaries", 0 });   // 1.3.0
 			}
 			// 2.92.0: the skipped frames (from SYNC, which is no longer shown) beside the drawn rate
 			{
 				const unsigned skippedAll = m_pFilter->m_DrawStats.m_dropped + m_RenderStats.dropped2;
 				const unsigned skipped = skippedAll > m_SkipBase ? skippedAll - m_SkipBase : 0;   // not those of the first 10 s
-				if (fpsOut > 1.0) g.items.push_back({ std::format(L"{:.3f} fps drawn, {} skipped", fpsOut, skipped), skipped ? 2 : 0 });
-				else g.items.push_back({ std::format(L"{} skipped", skipped), skipped ? 2 : 0 });
+				if (fpsOut > 1.0) playback.push_back({ std::format(L"{:.3f} fps drawn, {} skipped", fpsOut, skipped), skipped ? 2 : 0 });
+				else playback.push_back({ std::format(L"{} skipped", skipped), skipped ? 2 : 0 });
 			}
 			// 1.2.1: frame lock (file playback)
 			if (m_flUsed && m_flPeriod > 0) {
 				LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-				g.items.push_back({ std::format(L"Frame lock: refresh {:.3f} ms, {} holds, {} shifts", (double)m_flPeriod * 1000.0 / (double)fq.QuadPart, m_flHolds, m_flShifts), 0 });
+				playback.push_back({ std::format(L"Frame lock: refresh {:.3f} ms, {} holds, {} shifts", (double)m_flPeriod * 1000.0 / (double)fq.QuadPart, m_flHolds, m_flShifts), 0 });
 			}
 			// 2.141.0 (test): RIFE 24p -> 48p
 			if (m_view.magic == 0x56574543 && m_view.rife >= 1) {
-				if (!m_rife.Ready()) g.items.push_back({ m_rifeTried ? L"RIFE 48p: off (see log)" : L"RIFE 48p: waiting (23.976 film at 47.952 Hz, frame lock)", 2 });
-				else g.items.push_back({ std::format(L"RIFE 48p {}%: {} made, {} not shown, GPU {:.1f} ms", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.LastMs()), m_rifeNot ? 2 : 0 });
+				if (!m_rife.Ready()) playback.push_back({ m_rifeTried ? L"RIFE 48p: off (see log)" : L"RIFE 48p: waiting (23.976 film at 47.952 Hz, frame lock)", 2 });
+				else playback.push_back({ std::format(L"RIFE 48p {}%: {} made, {} not shown, GPU {:.1f} ms", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.LastMs()), m_rifeNot ? 2 : 0 });
 			}
 			// 2.109.0: ClipBit (Detail and Grain for low-bitrate 4K films)
 			if (m_view.magic == 0x56574543 && m_view.cbMode > 0) {
 				const std::wstring rate = m_view.cbKbps > 0 ? std::format(L"{:.1f} Mbps", m_view.cbKbps / 1000.0) : std::wstring(L"bitrate unknown");
-				if (m_view.cbState > 0 && !m_pPSBitrate) g.items.push_back({ L"ClipBit: shader failed", 2 });
-				else if (m_view.cbState > 0) g.items.push_back({ std::format(L"ClipBit on{}: detail {}, grain {} ({})", m_view.cbState == 2 ? L" for this film" : L"", m_view.detail, m_view.grain, rate), 0 });
-				else g.items.push_back({ std::format(L"ClipBit off ({})", rate), 0 });
+				if (m_view.cbState > 0 && !m_pPSBitrate) playback.push_back({ L"ClipBit: shader failed", 2 });
+				else if (m_view.cbState > 0) playback.push_back({ std::format(L"ClipBit on{}: detail {}, grain {} ({})", m_view.cbState == 2 ? L" for this film" : L"", m_view.detail, m_view.grain, rate), 0 });
+				else playback.push_back({ std::format(L"ClipBit off ({})", rate), 0 });
 			}
 			// 0.9.6: the load: GPU %, CPU %, GPU time per frame against the film's frame time.
 			{
@@ -12278,16 +12355,16 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 				t += m_loadCpu >= 0 ? std::format(L" \u00b7 CPU {}%", m_loadCpu) : std::wstring(L" \u00b7 CPU -");
 				if (m_loadMs >= 0.0f) t += limit > 0.0f ? std::format(L" \u00b7 render {:.1f} ms of {:.1f}", m_loadMs, limit) : std::format(L" \u00b7 render {:.1f} ms", m_loadMs);
 				const bool hot = m_loadGpu > 85 || (limit > 0.0f && m_loadMs > limit * 0.8f);
-				g.items.push_back({ t, hot ? 2 : 0 });
+				playback.push_back({ t, hot ? 2 : 0 });
 				// 1.1.0: the graphics card's temperature and fan speed
 				if (m_loadTempC >= 0)
-					g.items.push_back({ m_loadFan >= 0 ? std::format(L"GPU {} \u00b0C, fan {}%", m_loadTempC, m_loadFan) : std::format(L"GPU {} \u00b0C", m_loadTempC), 0 });
+					playback.push_back({ m_loadFan >= 0 ? std::format(L"GPU {} \u00b0C, fan {}%", m_loadTempC, m_loadFan) : std::format(L"GPU {} \u00b0C", m_loadTempC), 0 });
 				// 1.1.0: Video Processor's capture-to-display time in this PC
 				if (LatencyLive()) {
-					g.items.push_back({ std::format(L"Latency {:.0f} ms in this PC", m_latTotalMs), 0 });
-					g.items.push_back({ std::format(L"capture {:.0f} \u00b7 queue {:.0f} \u00b7 wait {:.0f} \u00b7 draw {:.0f}", m_latCapMs, m_latFwdMs, m_latWaitMs, m_latDrawMs), 0 });
+					playback.push_back({ std::format(L"Latency {:.0f} ms in this PC", m_latTotalMs), 0 });
+					playback.push_back({ std::format(L"capture {:.0f} \u00b7 queue {:.0f} \u00b7 wait {:.0f} \u00b7 draw {:.0f}", m_latCapMs, m_latFwdMs, m_latWaitMs, m_latDrawMs), 0 });
 				}
-				if (m_lensNNOff) g.items.push_back({ L"Lens upscale off for this film: frames were skipped", 2 });   // 2.113.0
+				if (m_lensNNOff) playback.push_back({ L"Lens upscale off for this film: frames were skipped", 2 });   // 2.113.0
 			}
 			// 2.115.0: the scaling path: sizes, then each step (yellow when one fell back)
 			if (m_scaleW1 > 0 && m_scaleW2 > 0) {
@@ -12449,13 +12526,25 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 		// own slot (an absent group leaves its slot empty), one text size and one height
 		// for the window, so nothing moves while playing. 2.92.0: one row:
 		//   FILE (or the source's own head) . SOURCE . HDR . OUTPUT . CLIPGUARD
+		// 1.3.0: PLAYBACK goes under HDR (a sub-heading in its column), or in HDR's slot
+		if (!playback.empty()) {
+			InfoGroup* h = nullptr;
+			for (auto& g : groups) if (g.name == L"HDR") h = &g;
+			if (h) {
+				h->items.push_back({ L"PLAYBACK", 4 });
+				for (const auto& it : playback) h->items.push_back(it);
+			} else {
+				InfoGroup g{ L"PLAYBACK", playback };
+				groups.push_back(g);
+			}
+		}
 		constexpr int kCols = 5, kBands = 1;
 		std::vector<int> slotOf(groups.size(), -1);
 		{
 			std::vector<bool> used(kCols * kBands, false);
 			auto want = [](const std::wstring& n) -> int {
 				if (n == L"SOURCE") return 1;
-				if (n == L"HDR") return 2;
+				if (n == L"HDR" || n == L"PLAYBACK") return 2;
 				if (n == L"OUTPUT") return 3;
 				if (n.rfind(L"CLIPGUARD", 0) == 0) return 4;
 				return -1;
@@ -12563,6 +12652,13 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 					for (const auto& it : g.items) {
 						if (n++ >= bandRows[b]) break;
 						int ix = x;
+						if (it.k == 4) {
+							// 1.3.0: a sub-heading inside the column, like the group's own
+							text(fG, x + tsz + hG / 3, iy + (rowH - hG * 5 / 4) / 2, cAccent, it.t);
+							tri(x, iy + (rowH - tsz) / 2, tsz, cAccent);
+							iy += rowH;
+							continue;
+						}
 						if (it.k == 2) {
 							// Worth a look: an orange box with "!", so it doesn't rest on colour alone.
 							const int by = iy + (hL * 5 / 4 - warnW) / 2;
