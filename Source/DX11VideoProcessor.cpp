@@ -9085,22 +9085,21 @@ float Jinc(float x)
 // 1.3.0: where the warp shrinks the picture the filter is widened to match (as a proper
 // downscale: no shimmer or moire there), up to 2x; and the result is dithered to the back
 // buffer's bits (8 or 10), since it is drawn again from the finished, already dithered frame.
-cbuffer CB : register(b0) { float4 P[6]; float4 prm; };
+// 1.5.1: Z, prm2: the lens colour fringe (as kCaPS: red x, y, blue x, y per zone, in
+// screen pixels at 4K; prm2.x 1 = on, prm2.y the scale to this screen). With it on, red and
+// blue are each read from their own shifted screen position, so the picture is resampled
+// once for both the geometry and the fringe.
+cbuffer CB : register(b0) { float4 P[6]; float4 prm; float4 Z[15]; float4 prm2; };
 float Hash(float2 q)
 {
 	return frac(sin(dot(q, float2(12.9898, 78.233))) * 43758.5453);
 }
-float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+float4 Ewa(float2 uv, float2 wh, float sc)
 {
-	uint w, h;
-	tex.GetDimensions(w, h);
-	const float2 wh = float2(w, h);
 	const float2 p = uv * wh - 0.5;
 	const float2 base = floor(p);
 	const float2 f = p - base;
 	const float R = 3.2383154841662362, BLUR = 0.9812505644269356, WZ = 1.2196698912665045;
-	// the source pixels one screen pixel covers: above 1 the picture is shrunk there
-	const float sc = clamp(max(length(ddx(uv * wh)), length(ddy(uv * wh))), 1.0, 2.0);
 	const int rr = (int)ceil(R * sc);
 	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
 	float wsum = 0.0;
@@ -9110,7 +9109,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 			const float2 o = float2((float)x, (float)y) - f;
 			const float d = length(o) / sc;
 			if (d >= R) continue;
-			const int2 cc = clamp(int2(base) + int2(x, y), int2(0, 0), int2((int)w - 1, (int)h - 1));
+			const int2 cc = clamp(int2(base) + int2(x, y), int2(0, 0), int2(wh) - 1);
 			const float4 t = tex.Load(int3(cc, 0));
 			const float wt = Jinc(d / BLUR) * Jinc(d * WZ / R);
 			sum += t * wt;
@@ -9119,7 +9118,31 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 		}
 	}
 	float4 c = sum / max(wsum, 1e-6);
-	c = lerp(c, clamp(c, lo, hi), 0.8);   // anti-ringing: no halos past the nearby pixels
+	return lerp(c, clamp(c, lo, hi), 0.8);   // anti-ringing: no halos past the nearby pixels
+}
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+	uint w, h;
+	tex.GetDimensions(w, h);
+	const float2 wh = float2(w, h);
+	// the source pixels one screen pixel covers: above 1 the picture is shrunk there
+	const float2 dx = ddx(uv), dy = ddy(uv);
+	const float sc = clamp(max(length(dx * wh), length(dy * wh)), 1.0, 2.0);
+	float4 c;
+	if (prm2.x > 0.5) {
+		float2 zc = float2(pos.x / wh.x * 5.0 - 0.5, pos.y / wh.y * 3.0 - 0.5);
+		zc = clamp(zc, float2(0.0, 0.0), float2(4.0, 2.0));
+		const int2 z0 = min(int2(floor(zc)), int2(3, 1));
+		const float2 fz = zc - (float2)z0;
+		const float4 a = Z[z0.y * 5 + z0.x], b = Z[z0.y * 5 + z0.x + 1], e = Z[(z0.y + 1) * 5 + z0.x], g = Z[(z0.y + 1) * 5 + z0.x + 1];
+		const float4 so = lerp(lerp(a, b, fz.x), lerp(e, g, fz.x), fz.y) * prm2.y;   // screen pixels
+		// the source position of a screen position a few pixels away: the warp is smooth, so
+		// its local slope (dx, dy per screen pixel) carries it
+		const float2 uvR = uv + dx * so.x + dy * so.y, uvB = uv + dx * so.z + dy * so.w;
+		const float4 cg = Ewa(uv, wh, sc);
+		c = float4(Ewa(uvR, wh, sc).r, cg.g, Ewa(uvB, wh, sc).b, cg.a);
+	} else
+		c = Ewa(uv, wh, sc);
 	if (prm.z > 0.0) {   // triangular dither, one step of the output's bits, a new pattern each frame
 		const float2 q = pos.xy + prm.w * float2(37.0, 17.0);
 		const float n = Hash(q) + Hash(q + float2(19.19, 47.47)) - 1.0;
@@ -9415,6 +9438,7 @@ void CDX11VideoProcessor::ReleaseGeometry()
 // a quadratic down, through all 12), onto black.
 void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 {
+	m_bCaInGeo = false;
 	if (!pBackBuffer || !m_pDevice || !m_pDeviceContext || !m_view.geoOn) return;
 	bool any = false;
 	for (int i = 0; i < 24; i++) if (m_view.pt[i] != 0) { any = true; break; }
@@ -9428,7 +9452,7 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 		if (SUCCEEDED(CompileShader(std::string(kGeoPS, sizeof(kGeoPS) - 1), nullptr, "ps_4_0", &b)) && b)
 			m_pDevice->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pPSGeo);
 		if (b) { b->Release(); b = nullptr; }
-		D3D11_BUFFER_DESC bd = { 112, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		D3D11_BUFFER_DESC bd = { 368, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };   // 1.5.1: with the colour fringe
 		m_pDevice->CreateBuffer(&bd, nullptr, &m_pCBGeo);
 		D3D11_RASTERIZER_DESC rd = {};
 		rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
@@ -9470,8 +9494,17 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 
 	const FLOAT black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	ctx->ClearRenderTargetView(rtv, black);
-	struct { float pt[24]; float prm[4]; } cbd = {};
+	struct { float pt[24]; float prm[4]; float z[60]; float prm2[4]; } cbd = {};
 	for (int i = 0; i < 24; i++) cbd.pt[i] = (float)m_view.pt[i] / 10000.0f;
+	// 1.5.1: the lens colour fringe in the same resample (DrawCA then does nothing)
+	bool anyCa = false;
+	if (m_view.caOn == 1) for (int i = 0; i < 60; i++) if (m_view.ca[i] != 0) { anyCa = true; break; }
+	if (anyCa) {
+		for (int i = 0; i < 60; i++) cbd.z[i] = (float)m_view.ca[i] / 100.0f;
+		cbd.prm2[0] = 1.0f;
+		cbd.prm2[1] = (float)d.Width / 3840.0f;
+	}
+	m_bCaInGeo = anyCa;
 	const UINT NX = 48, NY = 27;
 	cbd.prm[0] = (float)NX; cbd.prm[1] = (float)NY;
 	// 1.3.0: the dither step: 10-bit or 8-bit back buffer (0: none)
@@ -9517,7 +9550,8 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 // ---- 1.5.0: lens colour fringe (lateral chromatic aberration) ---------------------------
 // The lens puts red and blue a little off green, more towards the sides. Per zone (5 x 3,
 // smooth between the zone centres) red and blue are taken from where they are moved to:
-// green stays, red and blue are resampled (Catmull-Rom), so the fringes close up on screen.
+// green stays, red and blue are resampled (1.5.1: Lanczos3; with the screen geometry on, in
+// the geometry's own resample instead), so the fringes close up on screen.
 static const char kCaVS[] = R"(
 struct VSOut { float4 pos : SV_Position; };
 VSOut main(uint id : SV_VertexID)
@@ -9532,27 +9566,36 @@ VSOut main(uint id : SV_VertexID)
 static const char kCaPS[] = R"(
 Texture2D tex : register(t0);
 cbuffer CB : register(b0) { float4 Z[15]; float4 prm; };   // Z: red x, y, blue x, y (pixels at 4K) per zone, row by row; prm: scale to this screen, dither levels, frame
-float4 CubicW(float t)
+// 1.5.1: Lanczos3 (6 x 6, sharper than Catmull-Rom) with anti-ringing
+float Lz(float x)
 {
-	const float t2 = t * t, t3 = t2 * t;
-	return float4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+	x = abs(x);
+	if (x < 1e-5) return 1.0;
+	if (x >= 3.0) return 0.0;
+	const float px = 3.14159265 * x;
+	return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
 }
 float Ch(float2 p, int c, int2 wh)
 {
 	const float2 q = p - 0.5;
 	const float2 b = floor(q);
 	const float2 f = q - b;
-	const float4 wx = CubicW(f.x), wy = CubicW(f.y);
-	float s = 0.0;
-	[unroll] for (int j = 0; j < 4; j++) {
+	float wx[6], wy[6];
+	float sx = 0.0, sy = 0.0;
+	[unroll] for (int k = 0; k < 6; k++) { wx[k] = Lz(f.x - (float)(k - 2)); wy[k] = Lz(f.y - (float)(k - 2)); sx += wx[k]; sy += wy[k]; }
+	float s = 0.0, lo = 1e9, hi = -1e9;
+	[unroll] for (int j = 0; j < 6; j++) {
 		float r = 0.0;
-		[unroll] for (int i = 0; i < 4; i++) {
-			const int2 cc = clamp(int2(b) + int2(i - 1, j - 1), int2(0, 0), wh - 1);
-			r += tex.Load(int3(cc, 0))[c] * wx[i];
+		[unroll] for (int i = 0; i < 6; i++) {
+			const int2 cc = clamp(int2(b) + int2(i - 2, j - 2), int2(0, 0), wh - 1);
+			const float t = tex.Load(int3(cc, 0))[c];
+			r += t * wx[i];
+			if (i >= 2 && i <= 3 && j >= 2 && j <= 3) { lo = min(lo, t); hi = max(hi, t); }
 		}
 		s += r * wy[j];
 	}
-	return s;
+	s /= max(sx * sy, 1e-6);
+	return lerp(s, clamp(s, lo, hi), 0.8);   // anti-ringing: no halos past the nearest pixels
 }
 float Hash(float2 q)
 {
@@ -9582,6 +9625,7 @@ float4 main(float4 pos : SV_Position) : SV_Target
 void CDX11VideoProcessor::DrawCA(ID3D11Texture2D* pBackBuffer)
 {
 	if (!pBackBuffer || !m_pDevice || !m_pDeviceContext || m_view.caOn != 1) return;
+	if (m_bCaInGeo) return;   // 1.5.1: done in the geometry's resample
 	bool any = false;
 	for (int i = 0; i < 60; i++) if (m_view.ca[i] != 0) { any = true; break; }
 	if (!any) return;

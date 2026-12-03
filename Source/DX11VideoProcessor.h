@@ -1009,6 +1009,7 @@ private:
 	CComPtr<ID3D11ShaderResourceView> m_pCaSRV;
 	bool m_bCaTried = false;
 	UINT m_caFrame = 0;
+	bool m_bCaInGeo = false;   // 1.5.1: this frame's fringe was done in the geometry pass
 	void DrawCA(ID3D11Texture2D* pBackBuffer);
 	CComPtr<ID3D11VertexShader> m_pVSGeo;
 	CComPtr<ID3D11PixelShader> m_pPSGeo;
