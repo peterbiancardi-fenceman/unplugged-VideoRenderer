@@ -49,33 +49,49 @@ float BoxReach(float3 g, float3 d)
 // the same luminance (the projector's own), along a straight line in linear light, so the
 // hue holds. The BT.2020 edge in that direction lands on the projector's edge; colours
 // inside up to gmKnee of the edge are untouched, the rest is compressed smoothly (slope 1
-// at the knee). The edge includes the top: a saturated colour too bright for the
-// projector's primary is desaturated to fit, keeping its luminance (colour volume).
+// at the knee).
+// 1.6.0: near the edge the saturation is kept. A colour too bright for the projector's
+// primaries (BT.2020 yellow needing 103% red) is first dimmed, by up to 15%, at the same
+// chromaticity, instead of being desaturated towards a grey almost as bright as white. A
+// colour only slightly outside the projector's colours (one channel a little below 0,
+// up to 5% of the brightest) goes to the nearest edge; from 5% to 15% it blends into the
+// roll-off towards grey, which is unchanged for colours well outside.
 float3 GamutMap(float3 v)
 {
     float3 c2 = pow(saturate(v), gmGamma);
     float3 c = float3(dot(gmM0.xyz, c2), dot(gmM1.xyz, c2), dot(gmM2.xyz, c2));
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    if (mn >= 0.0 && mx <= 1.0) return v;   // inside: no change
+    float k = mx > 1.0 ? max(1.0 / mx, 0.85) : 1.0;   // dimmed by up to 15%
+    c *= k; mx *= k; mn *= k;
+    float3 oA = saturate(c);
     float Y = saturate(dot(gmY.xyz, c));
-    if (Y <= 1e-6) return v;
-    float3 g = Y.xxx;
-    float3 d = c - g;
-    float sP = BoxReach(g, d);        // projector's edge
-    if (sP >= 1.0) return v;          // inside: no change
-    float s2 = max(BoxReach(g, c2 - g), 1.0);   // BT.2020's edge (the same line: white and grey map to themselves)
-    float r = 1.0 / max(sP, 1e-6);    // where the colour is, in units of the projector's edge
-    float rmax = s2 * r;              // where BT.2020's edge is
-    float t = gmKnee;
-    float D = rmax - t, E = 1.0 - t;
-    float r2;
-    if (r <= t) r2 = r;
-    else if (D <= E + 1e-5) r2 = min(r, 1.0);
-    else {
-        float a = D * E / (D - E);    // Reinhard knee: slope 1 at t, rmax -> 1
-        float x = r - t;
-        r2 = t + x / (1.0 + x / a);
+    if (Y > 1e-6) {
+        float3 g = Y.xxx;
+        float3 d = c - g;
+        float sP = BoxReach(g, d);        // projector's edge
+        if (sP < 1.0) {
+            float s2 = max(BoxReach(g, c2 * k - g), 1.0);   // BT.2020's edge (the same line)
+            float r = 1.0 / max(sP, 1e-6);    // where the colour is, in units of the projector's edge
+            float rmax = s2 * r;              // where BT.2020's edge is
+            float t = gmKnee;
+            float D = rmax - t, E = 1.0 - t;
+            float r2;
+            if (r <= t) r2 = r;
+            else if (D <= E + 1e-5) r2 = min(r, 1.0);
+            else {
+                float a = D * E / (D - E);    // Reinhard knee: slope 1 at t, rmax -> 1
+                float x = r - t;
+                r2 = t + x / (1.0 + x / a);
+            }
+            r2 = min(r2, 1.0);
+            oA = saturate(g + d * (r2 / r));
+        }
     }
-    r2 = min(r2, 1.0);
-    float3 o = saturate(g + d * (r2 / r));
+    float3 oB = saturate(c);                  // the nearest edge
+    float nrel = max(-mn, 0.0) / max(mx, 1e-6);
+    float w = (1.0 - smoothstep(0.05, 0.15, nrel)) * (1.0 - smoothstep(1.0, 1.05, mx));
+    float3 o = lerp(oA, oB, w);
     float3 o2 = float3(dot(gmI0.xyz, o), dot(gmI1.xyz, o), dot(gmI2.xyz, o));
     return pow(saturate(o2), 1.0 / gmGamma);
 }
