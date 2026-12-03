@@ -973,7 +973,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace; };   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60]; };   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1000,6 +1000,16 @@ private:
 	bool m_bGamutMapOn = false, m_bGamutMapLogged = false;   // 1.3.0: the final pass maps to the projector's primaries
 	CRect m_videoRectOrig;   // the rect the player gave (before the lens)
 	CRect m_srcRectAna;      // the source part shown (the letterbox cut off with the lens)
+	// 1.5.0: lens colour fringe (lateral CA) correction, after the geometry
+	CComPtr<ID3D11VertexShader> m_pVSCa;
+	CComPtr<ID3D11PixelShader> m_pPSCa;
+	CComPtr<ID3D11Buffer> m_pCBCa;
+	CComPtr<ID3D11RasterizerState> m_pRSCa;
+	CComPtr<ID3D11Texture2D> m_pCaCopy;
+	CComPtr<ID3D11ShaderResourceView> m_pCaSRV;
+	bool m_bCaTried = false;
+	UINT m_caFrame = 0;
+	void DrawCA(ID3D11Texture2D* pBackBuffer);
 	CComPtr<ID3D11VertexShader> m_pVSGeo;
 	CComPtr<ID3D11PixelShader> m_pPSGeo;
 	CComPtr<ID3D11Buffer> m_pCBGeo;

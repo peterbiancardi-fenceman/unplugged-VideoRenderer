@@ -8085,6 +8085,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 #endif
 
 	DrawGeometry(pBackBuffer);   // 2.105.0: the screen's 12-point geometry, last (everything on it is fitted)
+	DrawCA(pBackBuffer);   // 1.5.0: the lens's colour fringe, on the finished screen
 
 	LoadEnd();   // 2.112.0
 	uint64_t tick3 = GetPreciseTick();
@@ -9405,6 +9406,8 @@ void CDX11VideoProcessor::ReleaseGeometry()
 	m_pVSGeo.Release(); m_pPSGeo.Release(); m_pCBGeo.Release(); m_pRSGeo.Release();
 	m_pGeoSRV.Release(); m_pGeoCopy.Release();
 	m_bGeoTried = false;
+	m_pVSCa.Release(); m_pPSCa.Release(); m_pCBCa.Release(); m_pRSCa.Release(); m_pCaSRV.Release(); m_pCaCopy.Release();   // 1.5.0
+	m_bCaTried = false;
 }
 
 // The finished frame (picture, subtitles, banner, menus) is drawn again through a mesh
@@ -9510,6 +9513,160 @@ void CDX11VideoProcessor::DrawGeometry(ID3D11Texture2D* pBackBuffer)
 
 
 // ---- 2.93.0: Depth --------------------------------------------------------------
+
+// ---- 1.5.0: lens colour fringe (lateral chromatic aberration) ---------------------------
+// The lens puts red and blue a little off green, more towards the sides. Per zone (5 x 3,
+// smooth between the zone centres) red and blue are taken from where they are moved to:
+// green stays, red and blue are resampled (Catmull-Rom), so the fringes close up on screen.
+static const char kCaVS[] = R"(
+struct VSOut { float4 pos : SV_Position; };
+VSOut main(uint id : SV_VertexID)
+{
+	VSOut o;
+	const float2 t = float2((float)((id << 1) & 2), (float)(id & 2));
+	o.pos = float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+	return o;
+}
+)";
+
+static const char kCaPS[] = R"(
+Texture2D tex : register(t0);
+cbuffer CB : register(b0) { float4 Z[15]; float4 prm; };   // Z: red x, y, blue x, y (pixels at 4K) per zone, row by row; prm: scale to this screen, dither levels, frame
+float4 CubicW(float t)
+{
+	const float t2 = t * t, t3 = t2 * t;
+	return float4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+float Ch(float2 p, int c, int2 wh)
+{
+	const float2 q = p - 0.5;
+	const float2 b = floor(q);
+	const float2 f = q - b;
+	const float4 wx = CubicW(f.x), wy = CubicW(f.y);
+	float s = 0.0;
+	[unroll] for (int j = 0; j < 4; j++) {
+		float r = 0.0;
+		[unroll] for (int i = 0; i < 4; i++) {
+			const int2 cc = clamp(int2(b) + int2(i - 1, j - 1), int2(0, 0), wh - 1);
+			r += tex.Load(int3(cc, 0))[c] * wx[i];
+		}
+		s += r * wy[j];
+	}
+	return s;
+}
+float Hash(float2 q)
+{
+	return frac(sin(dot(q, float2(12.9898, 78.233))) * 43758.5453);
+}
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+	uint w, h;
+	tex.GetDimensions(w, h);
+	const int2 wh = int2((int)w, (int)h);
+	float2 zc = float2(pos.x / (float)w * 5.0 - 0.5, pos.y / (float)h * 3.0 - 0.5);
+	zc = clamp(zc, float2(0.0, 0.0), float2(4.0, 2.0));
+	const int2 z0 = min(int2(floor(zc)), int2(3, 1));
+	const float2 fz = zc - (float2)z0;
+	const float4 a = Z[z0.y * 5 + z0.x], b = Z[z0.y * 5 + z0.x + 1], c = Z[(z0.y + 1) * 5 + z0.x], d = Z[(z0.y + 1) * 5 + z0.x + 1];
+	const float4 o = lerp(lerp(a, b, fz.x), lerp(c, d, fz.x), fz.y) * prm.x;
+	const float4 px = tex.Load(int3(int2(pos.xy), 0));
+	float3 col = saturate(float3(Ch(pos.xy + o.xy, 0, wh), px.g, Ch(pos.xy + o.zw, 2, wh)));
+	if (prm.y > 0.0) {
+		const float n = Hash(pos.xy + prm.z * 7.13) + Hash(pos.xy * 1.37 + prm.z * 3.71) - 1.0;
+		col = saturate(col + n / prm.y);
+	}
+	return float4(col, 1.0);
+}
+)";
+
+void CDX11VideoProcessor::DrawCA(ID3D11Texture2D* pBackBuffer)
+{
+	if (!pBackBuffer || !m_pDevice || !m_pDeviceContext || m_view.caOn != 1) return;
+	bool any = false;
+	for (int i = 0; i < 60; i++) if (m_view.ca[i] != 0) { any = true; break; }
+	if (!any) return;
+	if (!m_bCaTried) {
+		m_bCaTried = true;
+		ID3DBlob* b = nullptr;
+		if (SUCCEEDED(CompileShader(std::string(kCaVS, sizeof(kCaVS) - 1), nullptr, "vs_4_0", &b)) && b)
+			m_pDevice->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pVSCa);
+		if (b) { b->Release(); b = nullptr; }
+		if (SUCCEEDED(CompileShader(std::string(kCaPS, sizeof(kCaPS) - 1), nullptr, "ps_4_0", &b)) && b)
+			m_pDevice->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pPSCa);
+		if (b) { b->Release(); b = nullptr; }
+		D3D11_BUFFER_DESC bd = { 256, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		m_pDevice->CreateBuffer(&bd, nullptr, &m_pCBCa);
+		D3D11_RASTERIZER_DESC rd = {};
+		rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+		m_pDevice->CreateRasterizerState(&rd, &m_pRSCa);
+		m_pFilter->LogLine("renderer: colour fringe correction %s", (m_pVSCa && m_pPSCa && m_pCBCa) ? "ready" : "failed to set up");
+	}
+	if (!m_pVSCa || !m_pPSCa || !m_pCBCa || !m_pRSCa) return;
+
+	D3D11_TEXTURE2D_DESC d;
+	pBackBuffer->GetDesc(&d);
+	if (m_pCaCopy) {
+		D3D11_TEXTURE2D_DESC c;
+		m_pCaCopy->GetDesc(&c);
+		if (c.Width != d.Width || c.Height != d.Height || c.Format != d.Format) { m_pCaSRV.Release(); m_pCaCopy.Release(); }
+	}
+	if (!m_pCaCopy) {
+		D3D11_TEXTURE2D_DESC c = d;
+		c.MipLevels = 1; c.ArraySize = 1; c.SampleDesc.Count = 1; c.SampleDesc.Quality = 0;
+		c.Usage = D3D11_USAGE_DEFAULT; c.BindFlags = D3D11_BIND_SHADER_RESOURCE; c.CPUAccessFlags = 0; c.MiscFlags = 0;
+		if (FAILED(m_pDevice->CreateTexture2D(&c, nullptr, &m_pCaCopy))) return;
+		if (FAILED(m_pDevice->CreateShaderResourceView(m_pCaCopy, nullptr, &m_pCaSRV))) { m_pCaCopy.Release(); return; }
+	}
+	m_pDeviceContext->CopyResource(m_pCaCopy, pBackBuffer);
+
+	ID3D11RenderTargetView* rtv = nullptr;
+	if (FAILED(m_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &rtv)) || !rtv) return;
+	ID3D11DeviceContext* ctx = m_pDeviceContext;
+
+	// keep the pipeline as it was
+	ID3D11InputLayout* oIL = nullptr; ctx->IAGetInputLayout(&oIL);
+	D3D11_PRIMITIVE_TOPOLOGY oTop; ctx->IAGetPrimitiveTopology(&oTop);
+	ID3D11VertexShader* oVS = nullptr; ctx->VSGetShader(&oVS, nullptr, nullptr);
+	ID3D11PixelShader* oPS = nullptr; ctx->PSGetShader(&oPS, nullptr, nullptr);
+	ID3D11Buffer* oPSCB = nullptr; ctx->PSGetConstantBuffers(0, 1, &oPSCB);
+	ID3D11ShaderResourceView* oSRV = nullptr; ctx->PSGetShaderResources(0, 1, &oSRV);
+	ID3D11RasterizerState* oRS = nullptr; ctx->RSGetState(&oRS);
+	UINT nVP = 1; D3D11_VIEWPORT oVP = {}; ctx->RSGetViewports(&nVP, &oVP);
+	ID3D11BlendState* oBS = nullptr; FLOAT oBF[4] = {}; UINT oSM = 0; ctx->OMGetBlendState(&oBS, oBF, &oSM);
+
+	struct { float z[60]; float prm[4]; } cbd = {};
+	for (int i = 0; i < 60; i++) cbd.z[i] = (float)m_view.ca[i] / 100.0f;
+	cbd.prm[0] = (float)d.Width / 3840.0f;   // the values are pixels at 4K
+	cbd.prm[1] = (d.Format == DXGI_FORMAT_R10G10B10A2_UNORM) ? 1023.0f : (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) ? 255.0f : 0.0f;
+	cbd.prm[2] = (float)(m_caFrame++ & 255);
+	ctx->UpdateSubresource(m_pCBCa, 0, nullptr, &cbd, 0, 0);
+	const D3D11_VIEWPORT vp = { 0.0f, 0.0f, (FLOAT)d.Width, (FLOAT)d.Height, 0.0f, 1.0f };
+	ctx->RSSetViewports(1, &vp);
+	ctx->RSSetState(m_pRSCa);
+	ctx->OMSetRenderTargets(1, &rtv, nullptr);
+	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->VSSetShader(m_pVSCa, nullptr, 0);
+	ctx->PSSetShader(m_pPSCa, nullptr, 0);
+	ID3D11Buffer* cb = m_pCBCa;
+	ctx->PSSetConstantBuffers(0, 1, &cb);
+	ID3D11ShaderResourceView* srv = m_pCaSRV;
+	ctx->PSSetShaderResources(0, 1, &srv);
+	ctx->Draw(3, 0);
+
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	ctx->PSSetShaderResources(0, 1, &nullSRV);
+	ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	ctx->IASetInputLayout(oIL); ctx->IASetPrimitiveTopology(oTop);
+	ctx->VSSetShader(oVS, nullptr, 0); ctx->PSSetShader(oPS, nullptr, 0);
+	ctx->PSSetConstantBuffers(0, 1, &oPSCB); ctx->PSSetShaderResources(0, 1, &oSRV);
+	ctx->RSSetState(oRS); if (nVP) ctx->RSSetViewports(1, &oVP);
+	ctx->OMSetBlendState(oBS, oBF, oSM);
+	if (oIL) oIL->Release(); if (oVS) oVS->Release(); if (oPS) oPS->Release(); if (oPSCB) oPSCB->Release();
+	if (oSRV) oSRV->Release(); if (oRS) oRS->Release(); if (oBS) oBS->Release();
+	rtv->Release();
+}
 
 HRESULT CDX11VideoProcessor::InitDepth()
 {
