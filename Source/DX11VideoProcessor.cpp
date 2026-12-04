@@ -7125,7 +7125,8 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 		m_ClipGuard.SetFrameLockLine(std::format(L"on{}, refresh {:.3f} ms, {} refreshes per frame, frames={} holds={} shifts={}{}",
 			LatencyLive() ? L" (capture)" : L"", (double)P * 1000.0 / (double)f, N, m_flFrames, m_flHolds, m_flShifts,
 			(m_view.magic == 0x56574543 && m_view.rife >= 1)
-				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height()) : std::wstring(L", RIFE not ready"))
+				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height(),
+					(m_view.rifeMove >= 1 && !LatencyLive()) ? std::format(L" moving={} ({}) on={} off={} switches={} avgMovingShare={:.1f}%", m_view.rifeMove == 1 ? L"4px (High)" : (m_view.rifeMove == 2 ? L"10px (Medium)" : L"20px (Low)"), m_mvOk ? L"measured" : L"not measured", m_rifeGateOn, m_rifeGateOff, m_rifeGateSwitch, m_mvShareN ? m_mvShareSum / m_mvShareN : -1.0) : std::wstring()) : std::wstring(L", RIFE not ready"))
 				: std::wstring()));
 	}
 	return true;
@@ -9309,6 +9310,209 @@ bool CDX11VideoProcessor::RifeWanted() const
 		&& m_pFilter->m_filterState == State_Running && (m_flN == 2 || m_flN == 0);
 }
 
+// ---- 1.7.0: RIFE when moving -------------------------------------------------------------
+static const char kMvDown[] = R"(
+Texture2D<float4> src : register(t0);
+SamplerState smp : register(s0);
+RWTexture2D<float> dst : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	// 4 bilinear taps: the average of a 4 x 4 patch at 3840 wide
+	const float2 px = 1.0 / float2(960.0, 540.0);
+	const float2 uv = (float2(id.xy) + 0.5) * px;
+	float3 c = src.SampleLevel(smp, uv + px * float2(-0.25, -0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, -0.25), 0).rgb
+		+ src.SampleLevel(smp, uv + px * float2(-0.25, 0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, 0.25), 0).rgb;
+	dst[id.xy] = dot(c * 0.25, float3(0.2126, 0.7152, 0.0722));
+}
+)";
+// One group per 16 x 16 block: the best match within +-6 pixels in the frame before (sum of
+// absolute differences, no motion preferred on a near tie, parabola for the fraction).
+// Blocks without texture are left out. [0] textured blocks, [1..3] blocks moving at least
+// 1, 2.5, 5 pixels here (4, 10, 20 at 3840 wide), [4] the sum of motion x 100 (up to 8).
+static const char kMvMatch[] = R"(
+Texture2D<float> cur : register(t0);
+Texture2D<float> prv : register(t1);
+RWByteAddressBuffer O : register(u0);
+groupshared float W[784];
+groupshared float C[256];
+groupshared float S[169];
+[numthreads(16, 16, 1)]
+void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+	const int2 b0 = int2(g.xy) * 16;
+	C[gi] = cur.Load(int3(b0 + int2(t.xy), 0));
+	for (uint i = gi; i < 784; i += 256) {
+		int2 p = b0 - 6 + int2(i % 28, i / 28);
+		p = clamp(p, int2(0, 0), int2(959, 539));
+		W[i] = prv.Load(int3(p, 0));
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi < 169) {
+		const int dx = int(gi % 13), dy = int(gi / 13);
+		float s = 0.0;
+		for (int y = 0; y < 16; y++)
+			for (int x = 0; x < 16; x++)
+				s += abs(C[y * 16 + x] - W[(y + dy) * 28 + (x + dx)]);
+		S[gi] = s;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0) {
+		float m = 0.0, m2 = 0.0;
+		for (int k = 0; k < 256; k++) { m += C[k]; m2 += C[k] * C[k]; }
+		m /= 256.0;
+		const float sd = sqrt(max(m2 / 256.0 - m * m, 0.0));
+		if (sd < 0.02) return;   // flat: motion can't be told
+		int bi = 84; float bs = S[84];
+		for (int k2 = 0; k2 < 169; k2++) if (S[k2] < bs) { bs = S[k2]; bi = k2; }
+		if (S[84] <= bs * 1.03 + 1e-4) { bi = 84; bs = S[84]; }   // a near tie: no motion
+		const int dx = bi % 13 - 6, dy = bi / 13 - 6;
+		float fx = (float)dx, fy = (float)dy;
+		if (abs(dx) < 6) { const float a = S[bi - 1], c = S[bi + 1], d = a + c - 2.0 * bs; if (d > 1e-6) fx += clamp(0.5 * (a - c) / d, -0.5, 0.5); }
+		if (abs(dy) < 6) { const float a = S[bi - 13], c = S[bi + 13], d = a + c - 2.0 * bs; if (d > 1e-6) fy += clamp(0.5 * (a - c) / d, -0.5, 0.5); }
+		const float mag = (abs(dx) == 6 || abs(dy) == 6) ? 8.0 : length(float2(fx, fy));
+		uint o;
+		O.InterlockedAdd(0, 1, o);
+		if (mag >= 1.0) O.InterlockedAdd(4, 1, o);
+		if (mag >= 2.5) O.InterlockedAdd(8, 1, o);
+		if (mag >= 5.0) O.InterlockedAdd(12, 1, o);
+		O.InterlockedAdd(16, (uint)(min(mag, 8.0) * 100.0), o);
+	}
+}
+)";
+
+void CDX11VideoProcessor::RifeMotionRelease()
+{
+	m_pCSMvDown.Release(); m_pCSMvMatch.Release();
+	for (int i = 0; i < 2; i++) { m_mvLuma[i].Release(); m_mvLumaSrv[i].Release(); m_mvLumaUav[i].Release(); }
+	m_mvBuf.Release(); m_mvUav.Release(); m_mvSmp.Release();
+	for (int i = 0; i < 4; i++) { m_mvStage[i].Release(); m_mvStageKey[i] = LLONG_MIN; }
+	m_mvTried = m_mvOk = m_mvHavePrev = false;
+	m_mvLastKey = LLONG_MIN;
+	for (auto& r : m_mvRes) r = MvRes();
+}
+
+void CDX11VideoProcessor::RifeMotionCollect()
+{
+	if (!m_mvOk) return;
+	for (int i = 0; i < 4; i++) {
+		if (m_mvStageKey[i] == LLONG_MIN) continue;
+		D3D11_MAPPED_SUBRESOURCE mm;
+		if (SUCCEEDED(m_pDeviceContext->Map(m_mvStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mm))) {
+			const UINT* v = (const UINT*)mm.pData;
+			MvRes& r = m_mvRes[(size_t)(m_mvStageKey[i] & 63)];
+			r.key = m_mvStageKey[i];
+			r.valid = v[0]; r.m[0] = v[1]; r.m[1] = v[2]; r.m[2] = v[3]; r.sum = v[4];
+			m_pDeviceContext->Unmap(m_mvStage[i], 0);
+			m_mvStageKey[i] = LLONG_MIN;
+		}
+	}
+}
+
+// The new frame (as it enters the look-ahead) against the one before.
+void CDX11VideoProcessor::RifeMotionMeasure(const Tex2D_t* in, REFERENCE_TIME t)
+{
+	if (!in || !in->pShaderResource || t == INVALID_TIME || m_rtAvgTimePerFrame <= 0) return;
+	const long long key = llround((double)t / (double)m_rtAvgTimePerFrame);
+	if (key == m_mvLastKey) return;
+	if (!m_mvTried) {
+		m_mvTried = true;
+		CComPtr<ID3DBlob> b1, b2;
+		bool ok = SUCCEEDED(CompileShader(kMvDown, nullptr, "cs_5_0", &b1)) && SUCCEEDED(m_pDevice->CreateComputeShader(b1->GetBufferPointer(), b1->GetBufferSize(), nullptr, &m_pCSMvDown))
+			&& SUCCEEDED(CompileShader(kMvMatch, nullptr, "cs_5_0", &b2)) && SUCCEEDED(m_pDevice->CreateComputeShader(b2->GetBufferPointer(), b2->GetBufferSize(), nullptr, &m_pCSMvMatch));
+		for (int i = 0; i < 2 && ok; i++) {
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = 960; td.Height = 540; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R16_FLOAT;
+			td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			ok = SUCCEEDED(m_pDevice->CreateTexture2D(&td, nullptr, &m_mvLuma[i])) && SUCCEEDED(m_pDevice->CreateShaderResourceView(m_mvLuma[i], nullptr, &m_mvLumaSrv[i]))
+				&& SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_mvLuma[i], nullptr, &m_mvLumaUav[i]));
+		}
+		if (ok) {
+			D3D11_BUFFER_DESC bd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+			ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_mvBuf));
+			if (ok) {
+				D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+				ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+				ud.Buffer.FirstElement = 0; ud.Buffer.NumElements = 8; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+				ok = SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_mvBuf, &ud, &m_mvUav));
+			}
+			D3D11_BUFFER_DESC sd = { 32, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			for (int i = 0; i < 4 && ok; i++) ok = SUCCEEDED(m_pDevice->CreateBuffer(&sd, nullptr, &m_mvStage[i]));
+			D3D11_SAMPLER_DESC smd = {};
+			smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+			smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+			smd.MaxLOD = D3D11_FLOAT32_MAX;
+			ok = ok && SUCCEEDED(m_pDevice->CreateSamplerState(&smd, &m_mvSmp));
+		}
+		m_mvOk = ok;
+		m_pFilter->LogLine(ok ? "renderer: RIFE when moving: motion measure ready" : "renderer: RIFE when moving: motion measure failed to set up (RIFE runs on every frame)");
+	}
+	if (!m_mvOk) return;
+	RifeMotionCollect();
+	const bool follows = m_mvHavePrev && key == m_mvLastKey + 1;
+	const int now = m_mvHavePrev ? 1 - m_mvCur : m_mvCur;
+	{
+		ID3D11ShaderResourceView* srv[1] = { in->pShaderResource };
+		ID3D11UnorderedAccessView* uav[1] = { m_mvLumaUav[now] };
+		ID3D11SamplerState* smp[1] = { m_mvSmp };
+		m_pDeviceContext->CSSetShader(m_pCSMvDown, nullptr, 0);
+		m_pDeviceContext->CSSetShaderResources(0, 1, srv);
+		m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+		m_pDeviceContext->CSSetSamplers(0, 1, smp);
+		m_pDeviceContext->Dispatch(960 / 8, (540 + 7) / 8, 1);
+		ID3D11ShaderResourceView* nsrv[1] = {};
+		ID3D11UnorderedAccessView* nuav[1] = {};
+		m_pDeviceContext->CSSetShaderResources(0, 1, nsrv);
+		m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	}
+	if (follows) {
+		const UINT zero[4] = {};
+		m_pDeviceContext->ClearUnorderedAccessViewUint(m_mvUav, zero);
+		ID3D11ShaderResourceView* srv[2] = { m_mvLumaSrv[now], m_mvLumaSrv[m_mvCur] };
+		ID3D11UnorderedAccessView* uav[1] = { m_mvUav };
+		m_pDeviceContext->CSSetShader(m_pCSMvMatch, nullptr, 0);
+		m_pDeviceContext->CSSetShaderResources(0, 2, srv);
+		m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+		m_pDeviceContext->Dispatch(60, 33, 1);
+		ID3D11ShaderResourceView* nsrv[2] = {};
+		ID3D11UnorderedAccessView* nuav[1] = {};
+		m_pDeviceContext->CSSetShaderResources(0, 2, nsrv);
+		m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+		// read back a few frames later, never waiting; a slot still in use is dropped
+		const int w = m_mvStageW;
+		m_mvStageW = (m_mvStageW + 1) % 4;
+		m_pDeviceContext->CopyResource(m_mvStage[w], m_mvBuf);
+		m_mvStageKey[w] = key;
+	}
+	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
+	m_mvCur = now;
+	m_mvHavePrev = true;
+	m_mvLastKey = key;
+}
+
+// Whether RIFE makes the frame in between for the frame shown at shownT: on when it, the 2 after
+// it or the 3 before it moved enough. A frame not measured counts as still.
+bool CDX11VideoProcessor::RifeMotionGate(REFERENCE_TIME shownT)
+{
+	if (!m_mvOk || m_rtAvgTimePerFrame <= 0 || shownT == INVALID_TIME) return true;
+	RifeMotionCollect();
+	const int lvl = std::clamp(m_view.rifeMove, 1, 3);
+	const long long s = llround((double)shownT / (double)m_rtAvgTimePerFrame);
+	bool on = false;
+	for (long long k = s - 3; k <= s + 2 && !on; k++) {
+		const MvRes& r = m_mvRes[(size_t)(k & 63)];
+		if (r.key != k || r.valid < 50) continue;
+		on = r.m[lvl - 1] * 5 >= r.valid;   // 20% or more of the textured blocks
+	}
+	const MvRes& r0 = m_mvRes[(size_t)(s & 63)];
+	if (r0.key == s && r0.valid >= 50) { m_mvShareSum += 100.0 * r0.m[lvl - 1] / r0.valid; m_mvShareN++; }
+	if (on) m_rifeGateOn++; else m_rifeGateOff++;
+	if (on != m_rifeGateLast && (m_rifeGateOn + m_rifeGateOff) > 1) m_rifeGateSwitch++;
+	m_rifeGateLast = on;
+	return on;
+}
+
 // Keeps this frame's finished picture and makes the one in between it and the last frame.
 // True when that one is ready (m_rifeMid).
 bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime)
@@ -9324,6 +9528,7 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 		m_rifeW = bd.Width; m_rifeH = bd.Height;
 		m_rifeTried = false;
 		m_rifeTex[0].Release(); m_rifeTex[1].Release(); m_rifeSrv[0].Release(); m_rifeSrv[1].Release();
+		RifeMotionRelease();   // 1.7.0
 		m_rifeMid.Release(); m_rifeMidUav.Release();
 		RifeReset();
 		if (m_rifeLat != 0) {   // 1.2.4: back to what it was, then set again for the new size
@@ -9383,7 +9588,9 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 	const bool follows = m_rifeHavePrev && m_rifeLastT != INVALID_TIME && frameStartTime != INVALID_TIME && dur > 0
 		&& std::abs(frameStartTime - m_rifeLastT - dur) < dur / 2;
 	bool made = false;
-	if (follows) {
+	// 1.7.0: RIFE when moving (Media Player): still stretches show the real frame twice
+	const bool gate = !(m_view.rifeMove >= 1 && !LatencyLive()) || RifeMotionGate(frameStartTime - m_rtClipGuardShownDelay);
+	if (follows && gate) {
 		// 1.3.0: RIFE upscale RAVU-Zoom-AR (setting), else Lanczos
 		RifeTrt::UpFn upFn;
 		if (m_view.rifeUp == 1) {
@@ -10518,6 +10725,8 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				}
 				if (ok && pInputTexture->pTexture) {
 					m_pDeviceContext->CopyResource(m_ClipGuardDelay[m_ClipGuardDelayPos].pTexture, pInputTexture->pTexture);
+					// 1.7.0: RIFE when moving: the new frame's motion, measured as it comes in
+					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
 						m_rtClipGuardShownDelay = (REFERENCE_TIME)la * m_rtAvgTimePerFrame;

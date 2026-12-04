@@ -22,6 +22,7 @@
 
 #include "RifeTrt.h"   // 2.141.0
 
+#include <climits>   // 1.7.0
 #include <DXGI1_2.h>
 #include <dxva2api.h>
 #include <dxgi1_5.h>
@@ -973,7 +974,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60]; };   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; };   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -994,6 +995,30 @@ private:
 	bool RifeWanted() const;
 	bool RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime);
 	void RifeReset() { m_rifeHavePrev = false; m_rifeLastT = INVALID_TIME; }
+	// 1.7.0: RIFE when moving (Media Player): each new frame's motion against the one before is
+	// measured as it enters the look-ahead (a 960 x 540 luma copy, 16 x 16 blocks searched +-6
+	// pixels there); RIFE runs only for frames in or next to a moving stretch. The setting:
+	// 0 off (always), 1, 2, 3 = at least 20% of the textured blocks moving 4, 10, 20 pixels a
+	// frame (at 3840 wide); the player calls these High, Medium, Low.
+	struct MvRes { long long key = LLONG_MIN; unsigned valid = 0, m[3] = {}, sum = 0; };
+	CComPtr<ID3D11ComputeShader> m_pCSMvDown, m_pCSMvMatch;
+	CComPtr<ID3D11Texture2D> m_mvLuma[2];
+	CComPtr<ID3D11ShaderResourceView> m_mvLumaSrv[2];
+	CComPtr<ID3D11UnorderedAccessView> m_mvLumaUav[2];
+	CComPtr<ID3D11Buffer> m_mvBuf, m_mvStage[4];
+	CComPtr<ID3D11UnorderedAccessView> m_mvUav;
+	CComPtr<ID3D11SamplerState> m_mvSmp;
+	long long m_mvStageKey[4] = { LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN };
+	int m_mvStageW = 0, m_mvCur = 0;
+	bool m_mvTried = false, m_mvOk = false, m_mvHavePrev = false, m_rifeGateLast = false;
+	long long m_mvLastKey = LLONG_MIN;
+	MvRes m_mvRes[64];
+	unsigned m_rifeGateOn = 0, m_rifeGateOff = 0, m_rifeGateSwitch = 0;
+	double m_mvShareSum = 0.0; unsigned m_mvShareN = 0;
+	void RifeMotionMeasure(const Tex2D_t* in, REFERENCE_TIME t);
+	void RifeMotionCollect();
+	bool RifeMotionGate(REFERENCE_TIME shownT);
+	void RifeMotionRelease();
 	const volatile ViewShared* m_pView = nullptr;
 	ULONGLONG m_viewRetry = 0;
 	ViewShared m_view = {};
