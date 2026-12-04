@@ -1663,6 +1663,17 @@ public:
 	void SetOutputDetail(const std::wstring& s) { m_outDetail = s; }
 	std::wstring m_flLine;   // 1.2.3: frame lock and RIFE, for the log
 	void SetFrameLockLine(const std::wstring& s) { m_flLine = s; }
+	// 1.7.1: RIFE's cut check: frame pairs that differ 4% or more (0 cut, 1 quick, 2 near), for the log
+	struct RifeDiffRec { LONGLONG at; float pct; int kind; };
+	static constexpr int kRifeDiffRecs = 512;
+	RifeDiffRec m_rdRecs[kRifeDiffRecs] = {};
+	int m_rdHead = 0, m_rdCount = 0;
+	void AddRifeDiff(LONGLONG at, float pct, int kind)
+	{
+		m_rdRecs[m_rdHead] = { at, pct, kind };
+		m_rdHead = (m_rdHead + 1) % kRifeDiffRecs;
+		m_rdCount = std::min(m_rdCount + 1, kRifeDiffRecs);
+	}
 	void SetBitrateHelp(int detail, int grain, int state, int kbps, int mode) { m_bitDetail = detail; m_bitGrain = grain; m_cbState = state; m_cbKbps = kbps; m_cbMode = mode; }
 	int DepthEdges() const { return m_s.depthEdges; }
 	int DepthWide() const { return m_s.depthWide; }
@@ -2104,6 +2115,19 @@ private:
 		if (!m_flLine.empty()) {   // 1.2.3
 			std::string fl; for (wchar_t ch : m_flLine) fl += (ch < 128) ? (char)ch : '?';
 			fprintf(f, "# frame lock: %s\n", fl.c_str());
+		}
+		{   // 1.7.1: RIFE's cut check, the last 30 s: frame pairs that differ 4% or more. at = s before now,
+			// when RIFE ran (the frame shows about the look-ahead later)
+			LARGE_INTEGER q, fq; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
+			const double k = fq.QuadPart > 0 ? 1.0 / (double)fq.QuadPart : 0.0;
+			bool head = false;   // (no lock: a record read while written only misprints one log line)
+			for (int i = 0; i < m_rdCount; i++) {
+				const RifeDiffRec& r = m_rdRecs[(m_rdHead - m_rdCount + i + kRifeDiffRecs) % kRifeDiffRecs];
+				const double ago = (q.QuadPart - r.at) * k;
+				if (ago > 30.0) continue;
+				if (!head) { fprintf(f, "# rife cut check: #R,at_s,diff_pct,kind (cut >= 10%%, quick = 6%%+ and twice the pair before, both shown as the earlier frame; near 4-10%% = blended)\n"); head = true; }
+				fprintf(f, "#R,%.2f,%.1f,%s\n", -ago, r.pct, r.kind == 0 ? "cut" : (r.kind == 1 ? "quick" : "near"));
+			}
 		}
 		fprintf(f, "# limits: ring %.2f-%.2f flat %.2f-%.2f (or peak %.2f-%.2f) hot spot full up to %.2f x Hot spot below, release after %d frames\n", kHotRingFull, kHotLitRing, kHotFlatMin, kHotFlatFull, kBrightStart, kBrightFull, kHotBelowFull, kReleaseFrames);
 		fprintf(f, "t_s,picture,peak,fix,white,text,hot_pct,spots,lights,lamps,gate,graded,spread,dimmed,flat,ring,near,largest,skipped,grade_map,grade_white,strips,marker");

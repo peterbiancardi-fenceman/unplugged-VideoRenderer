@@ -7125,7 +7125,7 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 		m_ClipGuard.SetFrameLockLine(std::format(L"on{}, refresh {:.3f} ms, {} refreshes per frame, frames={} holds={} shifts={}{}",
 			LatencyLive() ? L" (capture)" : L"", (double)P * 1000.0 / (double)f, N, m_flFrames, m_flHolds, m_flShifts,
 			(m_view.magic == 0x56574543 && m_view.rife >= 1)
-				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height(),
+				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} quick={} near={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.Quick(), m_rife.Near(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height(),
 					(m_view.rifeMove >= 1 && !LatencyLive()) ? std::format(L" moving={} ({}) on={} off={} switches={} avgMovingShare={:.1f}%", m_view.rifeMove == 1 ? L"4px (High)" : (m_view.rifeMove == 2 ? L"10px (Medium)" : L"20px (Low)"), m_mvOk ? L"measured" : L"not measured", m_rifeGateOn, m_rifeGateOff, m_rifeGateSwitch, m_mvShareN ? m_mvShareSum / m_mvShareN : -1.0) : std::wstring()) : std::wstring(L", RIFE not ready"))
 				: std::wstring()));
 	}
@@ -9624,6 +9624,10 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 		}
 		made = m_rife.Run(m_pDeviceContext, m_rifeSrv[m_rifeCur], m_rifeSrv[slot], m_rifeMidUav, 0.005f * (float)std::min(m_view.rife, 100), upFn ? &upFn : nullptr);   // 2.144.0: strength 1-100% = t up to 0.5
 		if (!made && m_rife.Fails() == 1) m_pFilter->LogLine("renderer: RIFE run failed: %s", m_rife.Why().c_str());
+		// 1.7.1: the cut check's pairs of 4% or more, with their time, to the log
+		RifeTrt::DiffRec dr[8];
+		const int ndr = m_rife.TakeDiffs(dr, 8);
+		for (int i = 0; i < ndr; i++) m_ClipGuard.AddRifeDiff(dr[i].q, dr[i].pct, dr[i].kind);
 	}
 	m_rifeCur = slot;
 	m_rifeHavePrev = true;

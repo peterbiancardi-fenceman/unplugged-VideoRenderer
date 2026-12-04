@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cmath>
 #include <functional>
+#include <algorithm>
 #include "trt/NvInfer.h"
 
 HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppShaderBlob);
@@ -96,8 +97,12 @@ public:
 		// 2.142.0: scene cut: how different the two pictures are (mean luma difference on a 256 x 144
 		// grid), summed on the GPU; the last pass uses it, so nothing waits
 		{
+			// 1.7.1: the last pair's sum kept as [2] (the spike test), [3] = the cut decision (set below)
+			const D3D11_BOX b0 = { 0, 0, 0, 4, 1, 1 };
+			ctx->CopySubresourceRegion(m_prevBuf, 0, 0, 0, 0, m_diffBuf, 0, &b0);
 			const UINT zero[4] = {};
 			ctx->ClearUnorderedAccessViewUint(m_diffUav, zero);
+			ctx->CopySubresourceRegion(m_diffBuf, 0, 8, 0, 0, m_prevBuf, 0, &b0);
 			ID3D11ShaderResourceView* srv[2] = { prev, cur };
 			ID3D11UnorderedAccessView* uav[1] = { m_diffUav };
 			ID3D11SamplerState* smp[1] = { m_smp };
@@ -211,13 +216,25 @@ public:
 			QEnd(ctx);
 			// counted for the log two runs later (never waiting): [0] the cut sum, [1] still pixels
 			ctx->CopyResource(m_diffStage[m_stageW], m_diffBuf);
+			{ LARGE_INTEGER qq; QueryPerformanceCounter(&qq); m_stageQ[m_stageW] = qq.QuadPart; }   // 1.7.1: when, for the log
 			m_stageW = (m_stageW + 1) % 3;
 			if (m_stageN < 3) m_stageN++;
 			if (m_stageN == 3) {
 				D3D11_MAPPED_SUBRESOURCE mm;
 				if (SUCCEEDED(ctx->Map(m_diffStage[m_stageW], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mm))) {
 					const UINT* v = (const UINT*)mm.pData;
-					if (v[0] > kCutSum) m_cuts++;
+					// 1.7.1: pairs that differ 4% or more, with when, for the log (cuts and near misses)
+					const float pct = 100.0f * (float)v[0] / (1000.0f * 256.0f * 144.0f);
+					const bool isCut = v[3] != 0;   // 1.7.1: the shader's decision (10%+, or a 6%+ spike)
+					const int kind = v[0] > kCutSum ? 0 : (isCut ? 1 : 2);   // cut / quick / near
+					if (isCut || v[0] > kNearSum) {
+						m_dr[m_drHead] = { m_stageQ[m_stageW], pct, kind };
+						m_drHead = (m_drHead + 1) % kDrRecs;
+						m_drNew = std::min(m_drNew + 1, kDrRecs);
+						if (kind == 2) m_near++;
+						if (kind == 1) m_quick++;
+					}
+					if (isCut) m_cuts++;
 					else if (m_picW && m_picH) { m_stillSum += 100.0 * v[1] / ((double)m_picW * m_picH); m_stillN++; }
 					ctx->Unmap(m_diffStage[m_stageW], 0);
 				}
@@ -253,12 +270,26 @@ public:
 		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release();
 		for (auto& t : m_diffStage) t.Release();
 		m_stageW = 0; m_stageN = 0; m_cuts = 0; m_stillSum = 0.0; m_stillN = 0;
+		m_near = 0; m_drNew = 0;   // 1.7.1
+		m_quick = 0; m_prevBuf.Release();   // 1.7.1
 		m_constDone = false; m_evPending = false; m_lastMs = -1.0;
 	}
 
 	int Fails() const { return m_fails; }
 	// 2.142.0: scene cuts found (the in-between slot shows the earlier frame again)
 	unsigned Cuts() const { return m_cuts; }
+	// 1.7.1: frame pairs between 4% and the cut (blended, not caught), and the newest pairs of 4% or
+	// more with their time (QPC at the run), taken once each for the log
+	unsigned Near() const { return m_near; }
+	unsigned Quick() const { return m_quick; }   // 1.7.1: cuts found by the spike rule (under 10%)
+	struct DiffRec { LONGLONG q; float pct; int kind; };   // kind: 0 cut (10%+), 1 quick (spike), 2 near (blended)
+	int TakeDiffs(DiffRec* out, int max)
+	{
+		const int n = std::min(m_drNew, max);
+		for (int i = 0; i < n; i++) out[i] = m_dr[(m_drHead - m_drNew + i + kDrRecs) % kDrRecs];
+		m_drNew -= n;
+		return n;
+	}
 	double StillPct() const { return m_stillN ? m_stillSum / m_stillN : -1.0; }   // 2.145.0: average share of the picture kept real
 
 private:
@@ -426,8 +457,10 @@ private:
 			D3D11_BUFFER_DESC sd2 = {}; sd2.ByteWidth = 16; sd2.Usage = D3D11_USAGE_STAGING; sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 			CComPtr<ID3DBlob> b4, b5;
 			const std::string cutSum = std::to_string(kCutSum);
-			const D3D_SHADER_MACRO cutDef[] = { { "CUTSUM", cutSum.c_str() }, { nullptr, nullptr } };
-			bool ok2 = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_diffBuf)) && SUCCEEDED(dev->CreateUnorderedAccessView(m_diffBuf, &u, &m_diffUav));
+			const std::string spikeSum = std::to_string(kSpikeSum);
+			const D3D_SHADER_MACRO cutDef[] = { { "CUTSUM", cutSum.c_str() }, { "SPIKESUM", spikeSum.c_str() }, { nullptr, nullptr } };
+			bool ok2 = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_diffBuf)) && SUCCEEDED(dev->CreateUnorderedAccessView(m_diffBuf, &u, &m_diffUav))
+				&& SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &m_prevBuf));
 			for (auto& t : m_diffStage) ok2 = ok2 && SUCCEEDED(dev->CreateBuffer(&sd2, nullptr, &t));
 			ok2 = ok2 && SUCCEEDED(CompileShader(kDiff, nullptr, "cs_5_0", &b4)) && SUCCEEDED(dev->CreateComputeShader(b4->GetBufferPointer(), b4->GetBufferSize(), nullptr, &m_csDiff))
 				&& SUCCEEDED(CompileShader(kCut, cutDef, "cs_5_0", &b5)) && SUCCEEDED(dev->CreateComputeShader(b5->GetBufferPointer(), b5->GetBufferSize(), nullptr, &m_csCut));
@@ -518,7 +551,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	// taken from the earlier real full-size frame (its own detail: itself minus itself shrunk and
 	// scaled up the same way); less of it where the two real frames differ (fast motion), where
 	// it would land in the wrong place.
-	// 1.3.0: the earlier frame shrunk to the engine's size (as the pack pass samples it)
+	// 2.150.0: the earlier frame shrunk to the engine's size (as the pack pass samples it)
 	static constexpr const char* kDown = R"(
 Texture2D<float4> A : register(t0);
 SamplerState S : register(s0);
@@ -531,7 +564,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	O[id.xy] = float4(saturate(A.SampleLevel(S, (id.xy + 0.5) / float2(W, PH), 0).rgb), 1.0);
 }
 )";
-	// 1.3.0: the made frame scaled up by the chosen upscaler (G), plus the earlier real frame's
+	// 2.150.0: the made frame scaled up by the chosen upscaler (G), plus the earlier real frame's
 	// own detail (itself minus itself shrunk and scaled up the same way, GA), less where it moves
 	static constexpr const char* kUpR = R"(
 Texture2D<float4> G : register(t0);
@@ -599,6 +632,20 @@ void main(uint3 id : SV_DispatchThreadID)
 	// grid, x 1000 per sample, summed: a cut above kCutMean (a starting value, to be checked on films).
 	static constexpr float kCutMean = 0.10f;
 	static constexpr UINT kCutSum = (UINT)(kCutMean * 1000.0f * 256.0f * 144.0f);
+	// 1.7.1: near misses for the log: 4% and up (blended)
+	static constexpr float kNearMean = 0.04f;
+	// 1.7.1: the spike rule: a cut also when the pair differs 6% or more and at least twice the pair
+	// before (a cut or whip pan jumps in one frame; a pan builds up over several)
+	static constexpr float kSpikeMean = 0.06f;
+	static constexpr UINT kSpikeSum = (UINT)(kSpikeMean * 1000.0f * 256.0f * 144.0f);
+	static constexpr UINT kNearSum = (UINT)(kNearMean * 1000.0f * 256.0f * 144.0f);
+	static constexpr int kDrRecs = 64;
+	LONGLONG m_stageQ[3] = {};
+	DiffRec m_dr[kDrRecs] = {};
+	int m_drHead = 0, m_drNew = 0;
+	unsigned m_near = 0;
+	unsigned m_quick = 0;
+	CComPtr<ID3D11Buffer> m_prevBuf;   // 1.7.1: the last pair's sum, carried over the clear
 	static constexpr const char* kDiff = R"(
 Texture2D<float4> A : register(t0);
 Texture2D<float4> B : register(t1);
@@ -632,7 +679,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
 	if (gi == 0) gStill = 0;
 	GroupMemoryBarrierWithGroupSync();
-	const bool cut = D.Load(0) > CUTSUM;
+	// 1.7.1: [2] = the pair before's sum: a 6%+ spike of at least twice it is a cut too
+	const uint s = D.Load(0), pv = D.Load(8);
+	const bool cut = s > CUTSUM || (s > SPIKESUM && s >= 2u * pv);
+	if (id.x == 0 && id.y == 0) D.Store(12, cut ? 1u : 0u);
 	if (id.x < picW && id.y < picH) {
 		float3 a = P.Load(int3(id.xy, 0)).rgb;
 		if (cut) O[id.xy] = float4(a, 1.0);
@@ -662,7 +712,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 	CComPtr<ID3D11ShaderResourceView> m_smallSrv;
 	CComPtr<ID3D11UnorderedAccessView> m_smallUav;
 	CComPtr<ID3D11ComputeShader> m_csUp;
-	// 1.3.0: for an upscaler other than Lanczos: the earlier frame shrunk, both scaled up (RTVs)
+	// 2.150.0: for an upscaler other than Lanczos: the earlier frame shrunk, both scaled up (RTVs)
 	CComPtr<ID3D11ComputeShader> m_csDown, m_csUpR;
 	CComPtr<ID3D11Texture2D> m_smallPrev, m_big[2];
 	CComPtr<ID3D11ShaderResourceView> m_smallPrevSrv, m_bigSrv[2];
