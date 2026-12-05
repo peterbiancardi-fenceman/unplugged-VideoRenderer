@@ -975,7 +975,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin; };   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; };   // 1.9.0: laserLead / laserMin / laserOffVp in frames (negative = late); laserVp 1 = Video Processor too; laserShort = shortest black switched, ms   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1038,7 +1038,7 @@ private:
 	int m_laserWant = 0;
 	int m_laserT = 0, m_laserOnF = 0, m_laserOffF = 0;
 	int m_holdMs = 0;   // 2.167.0: the look-ahead hold in ms, at the film's own frame length
-	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0;   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
+	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0, m_laserNoOffUntil = -1;   // 1.9.0: m_laserNoOffUntil = the first picture frame after a black that was relit   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
 	unsigned m_laserOffs = 0, m_laserOffFrames = 0, m_laserSeq = 0;
 	// 2.165.1: once a second while playing: how many shown frames had a peak, missing, lost readbacks, black, peak range
 	unsigned m_lzFrames = 0, m_lzMissing = 0, m_lzBlack = 0, m_lzLost = 0, m_lzAheadSum = 0, m_lzColN = 0, m_lzColAgeSum = 0;

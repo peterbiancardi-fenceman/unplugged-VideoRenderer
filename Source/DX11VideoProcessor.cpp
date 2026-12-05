@@ -9494,7 +9494,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 64);
 		if (!m_pLaser) return;
 	}
-	const bool use = m_view.magic == 0x56574543 && m_view.laserMode >= 1 && m_blkOk && !LatencyLive() && m_laserShownSeq >= 0;   // 2.165.3
+	const bool use = m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1) && m_blkOk && m_laserShownSeq >= 0;   // 2.165.3 (1.9.0: Video Processor too)
 	int want = -1, peak = -1;
 	long long s = 0;
 	if (use) {
@@ -9506,11 +9506,11 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		// those frames. A black too short for an off and then an on in time keeps the light on.
 		const int T = std::max(0, m_laserT);
 		const double frMs = m_rtAvgTimePerFrame > 0 ? (double)m_rtAvgTimePerFrame / 10000.0 : 41.708;
-		const int onF = std::clamp((int)ceil(std::clamp(m_view.laserLead, 0, 3000) / frMs), 0, std::max(0, T - 1));
+		const int onF = std::clamp(m_view.laserLead, 0, std::max(0, T - 1));   // 1.9.0: set in frames
 		// off early by (ms): negative = late, off only once that much of the black has been shown (the
 		// TITAN's light goes off about 0.15-0.2 s before a picture sent at the same moment: J test)
-		const int offMs = std::clamp(m_view.laserMin, -1000, 3000);
-		const int offF = offMs >= 0 ? std::clamp((int)ceil(offMs / frMs), 0, std::max(0, T - 1)) : -std::min(30, (int)ceil(-offMs / frMs));
+		// 1.9.0: in frames (negative = late); the Video Processor has its own (1 frame late by default: its newest measure is a frame behind)
+		const int offF = std::clamp(LatencyLive() ? m_view.laserOffVp : m_view.laserMin, -30, std::max(0, T - 1));
 		auto black = [&](long long k) -> int {
 			const BlkRes& r = m_blk[(size_t)(k & 63)];
 			if (r.key != k || r.peak < 0) return -1;
@@ -9518,7 +9518,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		};
 		// the furthest frame whose measurement is back (the newest takes about a frame)
 		long long hz = s + T;
-		while (hz > s && black(hz) == -1) hz--;
+		while (hz > s - 8 && black(hz) == -1) hz--;   // 1.9.0: with no look-ahead the newest known frame is behind the shown one
 		const long long lead = hz - s;
 		long long f = hz;
 		const BlkRes& rf = m_blk[(size_t)(f & 63)];
@@ -9529,15 +9529,19 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			// nearer). 2.166.1: the frames before the black (still shown while the off call runs) don't
 			// count: 2.166.0 turned the light back on for them and off again mid-black.
 			want = 1;
-			for (long long k = std::max(s, m_laserBlackFrom); k <= std::min(s + onF, hz); k++) if (black(k) != 1) { want = 0; break; }
+			const long long lo = std::max(m_laserBlackFrom, std::min(s, hz)), hi = std::max(lo, std::min(s + onF, hz));   // 1.9.0: from the newest known frame when it is behind
+			for (long long k = lo; k <= hi; k++) if (black(k) != 1) { want = 0; m_laserNoOffUntil = k; break; }   // 1.9.0: this black is done
 		}
 		else if (hz >= s + offF) {
 			// on: go off when the frame offF ahead is black and stays black for onF frames from there
 			// (the on call can only go out once the off call is back, offF frames from now), or to the
 			// furthest frame seen when that is nearer
 			const long long a = s + offF;   // with a late off, a black frame already shown
-			const long long need = std::min(std::max(a + onF, s), hz);
-			bool ok = black(a) == 1;
+			// 1.9.0: the black must last laserShort ms (0 = Auto: the on time, so the light is back for the picture)
+			const int shortMs = std::clamp(m_view.laserShort, 0, 3000);
+			const int runF = shortMs > 0 ? std::max(1, (int)llround(shortMs / frMs)) - 1 : onF;
+			const long long need = std::min(std::max(a + runF, s), hz);
+			bool ok = black(a) == 1 && a > m_laserNoOffUntil;   // 1.9.0: a black relit for its picture isn't switched off again
 			for (long long k = a; ok && k <= need; k++) if (black(k) != 1) ok = false;
 			want = ok ? 1 : 0;
 			if (ok) m_laserBlackFromNew = a;   // 2.166.1: where this black starts
@@ -9548,7 +9552,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			// 2.165.1: the once-a-second count
 			m_lzFrames++;
 			if (peak < 0) m_lzMissing++;
-			else { m_lzMin = std::min(m_lzMin, peak); m_lzMax = std::max(m_lzMax, peak); if (peak <= 200) m_lzBlack++; m_lzAheadSum += (unsigned)(f - s); }
+			else { m_lzMin = std::min(m_lzMin, peak); m_lzMax = std::max(m_lzMax, peak); if (peak <= 200) m_lzBlack++; m_lzAheadSum += (unsigned)std::max(0LL, f - s); }
 			const DWORD now = GetTickCount();
 			if (now - m_lzTick >= 1000) {
 				if (m_lzTick != 0) {
@@ -10968,7 +10972,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					// 1.7.0: RIFE when moving: the new frame's motion, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
 					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
-					if (!second && m_view.magic == 0x56574543 && m_view.laserMode >= 1 && !LatencyLive()) LaserMeasure(pInputTexture, seqNew);
+					if (!second && m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
 						m_rtClipGuardShownDelay = (REFERENCE_TIME)la * m_rtAvgTimePerFrame;
@@ -10978,12 +10982,20 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					m_ClipGuardDelayPos = (m_ClipGuardDelayPos + 1) % ring;
 					m_ClipGuardDelayN = std::min(m_ClipGuardDelayN + 1, ring);
 				}
-			} else if (m_ClipGuardDelayRing) {
-				m_laserShownSeq = -1;
+			} else {
+				if (m_ClipGuardDelayRing) {
+					for (auto& t : m_ClipGuardDelay) t.Release();
+					m_ClipGuardDelayN = 0;
+					m_ClipGuardDelayRing = 0;
+				}
 				m_laserT = 0;
-				for (auto& t : m_ClipGuardDelay) t.Release();
-				m_ClipGuardDelayN = 0;
-				m_ClipGuardDelayRing = 0;
+				m_laserShownSeq = -1;
+				// 1.9.0: no look-ahead (Video Processor with it Off): the frame is shown as it comes in; laser
+				// off on black still counts and measures it (its result is back about a frame later)
+				if (!bBypass && m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) {
+					if (!second) LaserMeasure(pInputTexture, ++m_cgSeq);
+					m_laserShownSeq = m_cgSeq;
+				}
 			}
 			if (!cgMeasured) cgMeasure(pInputTexture);   // 2.166.0: the ring not filled yet, or not in use
 
