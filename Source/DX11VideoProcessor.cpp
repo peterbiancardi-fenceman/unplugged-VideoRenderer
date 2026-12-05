@@ -838,6 +838,11 @@ void CDX11VideoProcessor::ReleaseVP()
 
 void CDX11VideoProcessor::ReleaseDevice()
 {
+	// 1.8.0: laser off on black: the black measure's device objects (made again on the next frame)
+	m_pCSBlk.Release(); m_blkBuf.Release(); m_blkUav.Release(); m_blkSmp.Release();
+	for (int i = 0; i < 16; i++) { m_blkStage[i].Release(); m_blkStageKey[i] = LLONG_MIN; }
+	m_blkTried = m_blkOk = false;
+	m_blkLastKey = LLONG_MIN;
 	DLog(L"CDX11VideoProcessor::ReleaseDevice()");
 
 	ReleaseVP();
@@ -6335,6 +6340,7 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 
 	m_rtStart = rtStart;
 	m_rtClipGuardShownDelay = 0;   // set again by the look-ahead in Render when it holds a frame back
+	m_holdMs = 0;   // 1.8.0
 	CRefTime rtClock(rtStart);
 
 	VLog(L"[RT] ProcessSample #{} CopySample ENTER (rtStart={})", seq, (long long)rtStart);
@@ -8089,6 +8095,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	DrawCA(pBackBuffer);   // 1.5.0: the lens's colour fringe, on the finished screen
 
 	LoadEnd();   // 2.112.0
+	LaserUpdate(frameStartTime);   // 1.8.0: laser off on black, and the hold in ms for the sound
 	uint64_t tick3 = GetPreciseTick();
 	m_RenderStats.paintticks = tick3 - tick1;
 
@@ -9381,6 +9388,212 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, uint gi : SV_GroupIn
 	}
 }
 )";
+
+// 2.164.0: laser off on black. One thread per 4 x 4 patch at 3840 wide (4 bilinear taps, as the
+// motion measure); [0] = the brightest patch's max of R, G, B x 10000, of the finished picture.
+static const char kBlkMax[] = R"(
+Texture2D<float4> src : register(t0);
+SamplerState smp : register(s0);
+RWByteAddressBuffer o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const float2 px = 1.0 / float2(960.0, 540.0);
+	const float2 uv = (float2(id.xy) + 0.5) * px;
+	float3 c = src.SampleLevel(smp, uv + px * float2(-0.25, -0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, -0.25), 0).rgb
+		+ src.SampleLevel(smp, uv + px * float2(-0.25, 0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, 0.25), 0).rgb;
+	c *= 0.25;
+	const uint v = (uint)(saturate(max(c.r, max(c.g, c.b))) * 10000.0);
+	uint was;
+	o.InterlockedMax(0, v, was);
+}
+)";
+
+void CDX11VideoProcessor::LaserCollect()
+{
+	for (int i = 0; i < 16; i++) {
+		if (m_blkStageKey[i] == LLONG_MIN || !m_blkStage[i]) continue;
+		D3D11_MAPPED_SUBRESOURCE ms;
+		if (m_pDeviceContext->Map(m_blkStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) != S_OK) continue;
+		const int v = (int)((const UINT*)ms.pData)[0];
+		m_pDeviceContext->Unmap(m_blkStage[i], 0);
+		BlkRes& r = m_blk[(size_t)(m_blkStageKey[i] & 63)];
+		{ const long long age = m_blkLastKey - m_blkStageKey[i]; m_lzColN++; m_lzColAgeSum += (unsigned)std::max(0LL, age); m_lzColAgeMax = std::max(m_lzColAgeMax, (int)age); }   // 2.165.4: frames measured since this one, when it came back
+		r.key = m_blkStageKey[i];
+		r.peak = v;
+		m_blkStageKey[i] = LLONG_MIN;
+	}
+}
+
+// 2.165.3: frames are matched by their count into the look-ahead, not by time (2.165.2's log: the
+// time-based numbers of the measured and the shown frames never matched, every peak was "missing")
+void CDX11VideoProcessor::LaserMeasure(const Tex2D_t* in, long long key)
+{
+	if (!in || !in->pShaderResource) return;
+	if (key == m_blkLastKey) return;
+	m_blkLastKey = key;
+	if (!m_blkTried) {
+		m_blkTried = true;
+		CComPtr<ID3DBlob> b;
+		bool ok = SUCCEEDED(CompileShader(kBlkMax, nullptr, "cs_5_0", &b)) && SUCCEEDED(m_pDevice->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pCSBlk));
+		if (ok) {
+			D3D11_BUFFER_DESC bd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+			ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_blkBuf));
+			if (ok) {
+				D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+				ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+				ud.Buffer.FirstElement = 0; ud.Buffer.NumElements = 4; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+				ok = SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_blkBuf, &ud, &m_blkUav));
+			}
+			D3D11_BUFFER_DESC sd = { 16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			for (int i = 0; i < 16 && ok; i++) ok = SUCCEEDED(m_pDevice->CreateBuffer(&sd, nullptr, &m_blkStage[i]));
+			D3D11_SAMPLER_DESC smd = {};
+			smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+			smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+			smd.MaxLOD = D3D11_FLOAT32_MAX;
+			ok = ok && SUCCEEDED(m_pDevice->CreateSamplerState(&smd, &m_blkSmp));
+		}
+		m_blkOk = ok;
+		m_pFilter->LogLine(ok ? "renderer: laser off on black: black measure ready" : "renderer: laser off on black: black measure failed to set up (the laser stays on)");
+		LaserLogLine(ok ? "black measure ready" : "black measure failed to set up (the laser stays on)");   // 2.165.2
+	}
+	if (!m_blkOk) return;
+	LaserCollect();
+	const UINT zero[4] = {};
+	m_pDeviceContext->ClearUnorderedAccessViewUint(m_blkUav, zero);
+	ID3D11ShaderResourceView* srv[1] = { in->pShaderResource };
+	ID3D11UnorderedAccessView* uav[1] = { m_blkUav };
+	ID3D11SamplerState* smp[1] = { m_blkSmp };
+	m_pDeviceContext->CSSetShader(m_pCSBlk, nullptr, 0);
+	m_pDeviceContext->CSSetShaderResources(0, 1, srv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+	m_pDeviceContext->CSSetSamplers(0, 1, smp);
+	m_pDeviceContext->Dispatch(960 / 8, (540 + 7) / 8, 1);
+	ID3D11ShaderResourceView* nsrv[1] = {};
+	ID3D11UnorderedAccessView* nuav[1] = {};
+	m_pDeviceContext->CSSetShaderResources(0, 1, nsrv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
+	const int w = m_blkStageW;
+	m_blkStageW = (m_blkStageW + 1) % 16;
+	if (m_blkStageKey[w] != LLONG_MIN) m_lzLost++;   // 2.165.1: a readback not collected before its slot came round again
+	m_pDeviceContext->CopyResource(m_blkStage[w], m_blkBuf);
+	m_blkStageKey[w] = key;
+}
+
+// At each shown frame: the wanted laser state for the frame lead frames ahead (1 = off: black, and
+// the black lasts at least the minimum, or it is already off; 0 = on, also when not known), to the
+// player through the shared block: [0] magic, [1] want (-1 = not in use), [2] shown frame,
+// [3] tick, [4] that frame's peak (x10000, -1 not known), [5] counter.
+void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
+{
+	(void)frameStartTime;   // 2.165.3: frames are counted now
+	if (!m_pLaser) {
+		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 64, L"Local\\ClipGuard_laser_v1");
+		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 64);
+		if (!m_pLaser) return;
+	}
+	const bool use = m_view.magic == 0x56574543 && m_view.laserMode >= 1 && m_blkOk && !LatencyLive() && m_laserShownSeq >= 0;   // 2.165.3
+	int want = -1, peak = -1;
+	long long s = 0;
+	if (use) {
+		s = m_laserShownSeq;   // 2.165.3: the shown frame's count (was its time / frame length)
+		LaserCollect();
+		// 2.166.0: the picture is held m_laserT frames (24); every frame up to there is measured. Off is
+		// wanted from offF frames before the first black frame and on from onF frames before the first
+		// frame with picture (the TITAN's call times, from the player in ms), so the light changes on
+		// those frames. A black too short for an off and then an on in time keeps the light on.
+		const int T = std::max(0, m_laserT);
+		const double frMs = m_rtAvgTimePerFrame > 0 ? (double)m_rtAvgTimePerFrame / 10000.0 : 41.708;
+		const int onF = std::clamp((int)ceil(std::clamp(m_view.laserLead, 0, 3000) / frMs), 0, std::max(0, T - 1));
+		const int offF = std::clamp((int)ceil(std::clamp(m_view.laserMin, 0, 3000) / frMs), 0, std::max(0, T - 1));
+		auto black = [&](long long k) -> int {
+			const BlkRes& r = m_blk[(size_t)(k & 63)];
+			if (r.key != k || r.peak < 0) return -1;
+			return r.peak <= 200 ? 1 : 0;   // the brightest patch at 2% or below: black
+		};
+		// the furthest frame whose measurement is back (the newest takes about a frame)
+		long long hz = s + T;
+		while (hz > s && black(hz) == -1) hz--;
+		const long long lead = hz - s;
+		long long f = hz;
+		const BlkRes& rf = m_blk[(size_t)(f & 63)];
+		peak = rf.key == f ? rf.peak : -1;
+		want = 0;
+		if (m_laserWant == 1) {
+			// off: stay off until a frame with picture AFTER the black's start is onF frames away (or
+			// nearer). 2.166.1: the frames before the black (still shown while the off call runs) don't
+			// count: 2.166.0 turned the light back on for them and off again mid-black.
+			want = 1;
+			for (long long k = std::max(s, m_laserBlackFrom); k <= std::min(s + onF, hz); k++) if (black(k) != 1) { want = 0; break; }
+		}
+		else if (hz >= s + offF) {
+			// on: go off when the frame offF ahead is black and stays black for onF frames from there
+			// (the on call can only go out once the off call is back, offF frames from now), or to the
+			// furthest frame seen when that is nearer
+			const long long a = s + offF;
+			const long long need = std::min(a + onF, hz);
+			bool ok = black(a) == 1;
+			for (long long k = a; ok && k <= need; k++) if (black(k) != 1) ok = false;
+			want = ok ? 1 : 0;
+			if (ok) m_laserBlackFromNew = a;   // 2.166.1: where this black starts
+		}
+		m_laserOnF = onF; m_laserOffF = offF;
+		if (s != m_laserKey) {
+			m_laserKey = s;
+			// 2.165.1: the once-a-second count
+			m_lzFrames++;
+			if (peak < 0) m_lzMissing++;
+			else { m_lzMin = std::min(m_lzMin, peak); m_lzMax = std::max(m_lzMax, peak); if (peak <= 200) m_lzBlack++; m_lzAheadSum += (unsigned)(f - s); }
+			const DWORD now = GetTickCount();
+			if (now - m_lzTick >= 1000) {
+				if (m_lzTick != 0) {
+					char t[420];
+					sprintf_s(t, "%u frames, %u peak known, %u missing, %u readbacks lost, %u black, peak min %d max %d (x10000, black = 200 or less), seen %d ahead, used %.1f frames ahead on average, held %d (on %d / off %d frames early), shown frame %lld, newest measured %lld, %u came back %.1f frames late on average (max %d)",
+						m_lzFrames, m_lzFrames - m_lzMissing, m_lzMissing, m_lzLost, m_lzBlack, m_lzMin == INT_MAX ? -1 : m_lzMin, m_lzMax, (int)lead,
+						m_lzFrames > m_lzMissing ? (double)m_lzAheadSum / (double)(m_lzFrames - m_lzMissing) : -1.0, m_laserT, m_laserOnF, m_laserOffF, s, m_blkLastKey, m_lzColN, m_lzColN ? (double)m_lzColAgeSum / (double)m_lzColN : -1.0, m_lzColAgeMax);
+					LaserLogLine(t);   // 2.165.2: m_pFilter->LogLine has no sink in the player
+				}
+				m_lzTick = now; m_lzFrames = m_lzMissing = m_lzBlack = m_lzLost = m_lzAheadSum = m_lzColN = m_lzColAgeSum = 0; m_lzColAgeMax = -1; m_lzMin = INT_MAX; m_lzMax = -1;
+			}
+			if (want == 1 && m_laserWant != 1) { m_laserOffs++; m_laserBlackFrom = m_laserBlackFromNew; }   // 2.166.1
+			if (want == 1) m_laserOffFrames++;
+			m_laserWant = want;
+		}
+	}
+	else m_laserWant = 0;
+	m_pLaser[1] = want;
+	m_pLaser[2] = (int32_t)s;
+	m_pLaser[3] = (int32_t)GetTickCount();
+	m_pLaser[4] = peak;
+	m_pLaser[6] = m_holdMs;   // 2.167.0: the picture's hold in ms (the player holds the sound by it)
+	m_pLaser[5] = (int32_t)++m_laserSeq;
+	m_pLaser[0] = 0x4C415352;   // "LASR"
+}
+
+// 2.165.2: laser off on black: a line into the player's laser.log (%LOCALAPPDATA%\ClipGuard\MediaPlayer),
+// which the player's logs carry
+void CDX11VideoProcessor::LaserLogLine(const char* text)
+{
+	wchar_t dir[MAX_PATH] = {};
+	if (!GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH)) return;
+	const std::wstring path = std::wstring(dir) + L"\\ClipGuard\\MediaPlayer\\laser.log";
+	SYSTEMTIME t = {};
+	GetLocalTime(&t);
+	char line[600];
+	sprintf_s(line, "%04u-%02u-%02u %02u:%02u:%02u.%03u  renderer: %s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, text);
+	for (int tries = 0; tries < 3; tries++) {   // the player may be writing it at that moment
+		HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h != INVALID_HANDLE_VALUE) {
+			DWORD wr = 0;
+			WriteFile(h, line, (DWORD)strlen(line), &wr, nullptr);
+			CloseHandle(h);
+			return;
+		}
+		Sleep(1);
+	}
+}
 
 void CDX11VideoProcessor::RifeMotionRelease()
 {
@@ -10694,21 +10907,34 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			const float scY = (float)rect.Height() / inH;
 
 			m_ClipGuard.GpuBegin();
-			if (!bBypass && rect.Width() > 0 && rect.Height() > 0) {
+			// 2.166.0: laser off on black holds the picture 24 frames; ClipGuard still measures the frame
+			// its own look-ahead expects (the one la frames before the shown one), taken from the ring
+			auto cgMeasure = [&](const Tex2D_t* src) {
+				if (bBypass || rect.Width() <= 0 || rect.Height() <= 0 || !src) return;
 				m_ClipGuard.FillMeasureCB(scX / m_ClipGuard.CellsX(), scY / m_ClipGuard.CellsY(), offX, offY, scX, scY);
-				const HRESULT hrM = TextureCopyRect(*pInputTexture, m_ClipGuard.MeasureTex(), rect,
+				const HRESULT hrM = TextureCopyRect(*src, m_ClipGuard.MeasureTex(), rect,
 					CRect(0, 0, m_ClipGuard.CellsX(), m_ClipGuard.CellsY()), m_ClipGuard.PSMeasure(), m_ClipGuard.CBMeasure(), 0, false);
 				if (SUCCEEDED(hrM)) {
 					m_ClipGuard.EndMeasure();
 				}
-			}
+			};
+			// 2.167.0: Ultra High Performance (24) holds 24 frames; ClipGuard's method stays at 12 inside it.
+			// Laser off on black no longer forces 24: it uses the hold that is set.
+			const UINT laHold = (UINT)m_ClipGuard.HoldFrames();
+			const UINT laCg = std::min(laHold, 12u);
+			const UINT laT = laHold;   // all the frames the picture is held back
+			const UINT laPre = laT - laCg;                              // of them, before ClipGuard's own look-ahead
+			m_laserT = (int)laT;
+			m_holdMs = (!bBypass && laT > 0 && m_rtAvgTimePerFrame > 0) ? (int)llround((double)laT * (double)m_rtAvgTimePerFrame / 10000.0) : 0;   // 2.167.0: for the sound
+			bool cgMeasured = false;
+			if (laPre == 0) { cgMeasure(pInputTexture); cgMeasured = true; }
 
 			// Look-ahead: keep the last frames and show the one from N frames ago.
 			// The measurement just read is from 2 frames ago, so at N = 2 the fix
 			// lands on the frame it was measured on; beyond 2 it can also start
 			// fading a new spot in before the light appears.
 			const Tex2D_t* pShow = pInputTexture;
-			const UINT la = (UINT)m_ClipGuard.LookAheadFrames();
+			const UINT la = laT;   // 2.166.0 (was ClipGuard's look-ahead alone)
 			m_rtClipGuardShownDelay = 0;
 			if (!bBypass && la > 0) {
 				const UINT ring = la + 1;
@@ -10729,20 +10955,34 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				}
 				if (ok && pInputTexture->pTexture) {
 					m_pDeviceContext->CopyResource(m_ClipGuardDelay[m_ClipGuardDelayPos].pTexture, pInputTexture->pTexture);
+					const long long seqNew = ++m_cgSeq;   // 2.165.3
+					m_cgSlotSeq[m_ClipGuardDelayPos] = seqNew;
+					// 2.166.0: ClipGuard measures the frame laPre frames older than the newest, once it is there
+					if (!cgMeasured && m_ClipGuardDelayN >= laPre) {
+						cgMeasure(&m_ClipGuardDelay[(m_ClipGuardDelayPos + ring - laPre) % ring]);
+						cgMeasured = true;
+					}
 					// 1.7.0: RIFE when moving: the new frame's motion, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
+					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
+					if (!second && m_view.magic == 0x56574543 && m_view.laserMode >= 1 && !LatencyLive()) LaserMeasure(pInputTexture, seqNew);
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
 						m_rtClipGuardShownDelay = (REFERENCE_TIME)la * m_rtAvgTimePerFrame;
+						m_laserShownSeq = m_cgSlotSeq[(m_ClipGuardDelayPos + 1) % ring];   // 2.165.3: the shown frame's number
 					}
+					else m_laserShownSeq = -1;
 					m_ClipGuardDelayPos = (m_ClipGuardDelayPos + 1) % ring;
 					m_ClipGuardDelayN = std::min(m_ClipGuardDelayN + 1, ring);
 				}
 			} else if (m_ClipGuardDelayRing) {
+				m_laserShownSeq = -1;
+				m_laserT = 0;
 				for (auto& t : m_ClipGuardDelay) t.Release();
 				m_ClipGuardDelayN = 0;
 				m_ClipGuardDelayRing = 0;
 			}
+			if (!cgMeasured) cgMeasure(pInputTexture);   // 2.166.0: the ring not filled yet, or not in use
 
 			// 2.93.2: Depth on the frame about to be shown (after the look-ahead), so a change
 			// shows on the next redraw, paused too, and the look-ahead frames stay as they are.
@@ -12340,6 +12580,7 @@ void CDX11VideoProcessor::LoadSample()
 template <class CI> static std::wstring CgLookAheadText(const CI& ci)
 {
 	const wchar_t* who = ci.laSource == 1 ? L" (Kaleidescape)" : ci.laSource == 2 ? L" (Video Processor)" : ci.laSource == 3 ? L" (Media Player)" : L"";
+	if (ci.lookAhead >= 24) return std::wstring(L"Ultra High Performance") + who;   // 1.8.0
 	if (ci.lookAhead >= 12) return std::wstring(L"High Performance") + who;
 	if (ci.lookAhead > 0) return std::format(L"Look-ahead {} frames", ci.lookAhead) + who;
 	return std::wstring(L"Look-ahead Off") + who;
@@ -13106,7 +13347,7 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 			if (r.heading) continue;
 			wNames = std::max(wNames, width(fM, r.name));
 		}
-		const int wVals = std::max(std::max(std::max(width(fM, L"Side by side"), width(fM, L"Restart & update")), width(fM, L"High Performance")), width(fM, L"6 frames (Kaleidescape)")) + u * 2;   // and the < > arrows
+		const int wVals = std::max(std::max(std::max(width(fM, L"Side by side"), width(fM, L"Restart & update")), width(fM, L"Ultra High Performance")), width(fM, L"6 frames (Kaleidescape)")) + u * 2;   // and the < > arrows
 		int wKey = 0, wWhat = 0;
 		for (const auto& k : m.keys) {
 			wKey = std::max(wKey, width(fS, k.key));

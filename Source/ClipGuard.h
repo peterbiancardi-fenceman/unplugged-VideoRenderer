@@ -968,7 +968,8 @@ public:
 	bool Ready() const { return m_pPSMain && m_pPSMeasure && m_pCBMain && m_pCBMeasure && m_pMeasureTex[1] && m_pStaging[1][kStaging - 1] && m_pMaskSRV[1] && m_pMaskSampler; }
 	UINT CellsX() const { return m_cx; }
 	UINT CellsY() const { return m_cy; }
-	int LookAheadFrames() const { return m_s.enabled ? m_s.lookAhead : 0; }
+	int LookAheadFrames() const { return m_s.enabled ? std::min(m_s.lookAhead, 12) : 0; }   // ClipGuard's method (1.8.0: at most 12)
+	int HoldFrames() const { return m_s.enabled ? m_s.lookAhead : 0; }   // 1.8.0: the frames the picture is held (24 = Ultra High Performance)
 	// Frames the shown picture is behind the newest measurement (look-ahead beyond 2).
 	int Lead() const { return std::max(0, LookAheadFrames() - 2); }
 	// Of those frames, how many confirm a new mid-scene light before its patch
@@ -1886,7 +1887,8 @@ public:
 		{
 			// 2.68.0: the player says whose look-ahead this is (Media Player / Video Processor).
 			const wchar_t* who = m_s.laSource == 1 ? L" (Kaleidescape)" : m_s.laSource == 2 ? L" (Video Processor)" : m_s.laSource == 3 ? L" (Media Player)" : L"";
-			if (m_s.lookAhead >= kHPFrames) swprintf_s(v[14], L"High Performance%ls", who);
+			if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 1.8.0
+			else if (m_s.lookAhead >= kHPFrames) swprintf_s(v[14], L"High Performance%ls", who);
 			else if (m_s.lookAhead > 0) swprintf_s(v[14], L"%d frames%ls", m_s.lookAhead, who);
 			else swprintf_s(v[14], L"Off%ls", who);
 		}
@@ -2254,7 +2256,8 @@ private:
 		if (v <= 2) return 2;   // 1 = "on" from 2.12.0
 		if (v <= 4) return 4;
 		if (v <= 6) return 6;
-		return 12;              // High Performance
+		if (v <= 12) return 12; // High Performance
+		return 24;              // 1.8.0: Ultra High Performance (the hold; ClipGuard's method stays at 12)
 	}
 
 	static double NowMs()
@@ -3390,7 +3393,7 @@ private:
 			m_s.kscape      = m_s.plus && s->kscape != 0;
 			m_s.laSource    = m_s.plus ? std::clamp((int)s->kscape, 0, 3) : 0;
 			m_s.lookAhead   = NormLookAhead((int)s->lookAhead);
-			if (!m_s.plus) m_s.lookAhead = std::min(m_s.lookAhead, 6);   // High Performance is ClipGuard+ only
+			// 1.8.0: High Performance and Ultra High Performance are open to everyone (the player limits capture to 12)
 			m_s.overlayOn   = s->overlayOn != 0;
 			m_s.infoOn      = s->infoOn != 0;
 			m_s.pinned      = s->overlayPinned != 0;

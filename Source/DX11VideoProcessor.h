@@ -919,7 +919,7 @@ private:
 	int  m_iNeuralBanner = 0;            // banner: 0 not used, 1 running, 2 loading, 3 failed
 	CD3D11Rectangle     m_ClipGuardRect;   // ClipGuard overlay panel, bars and key caps
 	CD3D11Quadrilateral m_ClipGuardQuad;   // ClipGuard overlay icon
-	Tex2D_t  m_ClipGuardDelay[13];  // look-ahead: the last frames, shown 2-12 frames late
+	Tex2D_t  m_ClipGuardDelay[25];   // 1.8.0: 25 (Ultra High Performance holds 24)  // look-ahead: the last frames, shown 2-12 frames late
 	UINT     m_ClipGuardDelayN = 0;
 	REFERENCE_TIME m_rtClipGuardShownDelay = 0;   // 2.68.0: how far the frame on screen is behind m_rtStart (look-ahead); subtitles follow it
 	// Banner "Skipped": frames skipped in the first 10 s of playback, and in
@@ -954,6 +954,7 @@ private:
 	ULONGLONG m_bnCandSince = 0;         // 1.2.0: since when (0 none)
 	REFERENCE_TIME m_SkipGraceT = 0;     // played time since the start or seek, up to 10 s
 	UINT     m_ClipGuardDelayPos = 0;
+	long long m_cgSeq = 0, m_cgSlotSeq[25] = {}, m_laserShownSeq = -1;   // 1.8.0: frames counted into the look-ahead; each slot's number; the shown one's
 	UINT     m_ClipGuardDelayRing = 0;  // slots in use (look-ahead + 1), 0 = off
 	Tex2D_t  m_ClipGuardOut;        // copy of the picture as sent, measured for the readout
 	// 2.93.0: Depth (Detail / Edges / Depth), see Depth.h
@@ -974,7 +975,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; };   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin; };   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1019,6 +1020,35 @@ private:
 	void RifeMotionCollect();
 	bool RifeMotionGate(REFERENCE_TIME shownT);
 	void RifeMotionRelease();
+	// 2.164.0: laser off on black. Each frame's brightest 4 x 4 patch (max of R, G, B, x10000) is
+	// measured as it enters the look-ahead; at each shown frame the wanted laser state (lead frames
+	// ahead) goes to the player through Local\ClipGuard_laser_v1, and the player switches it.
+	struct BlkRes { long long key = LLONG_MIN; int peak = -1; };
+	BlkRes m_blk[64];
+	CComPtr<ID3D11ComputeShader> m_pCSBlk;
+	CComPtr<ID3D11Buffer> m_blkBuf, m_blkStage[16];   // 2.165.2: 16 readback slots (was 4)
+	CComPtr<ID3D11UnorderedAccessView> m_blkUav;
+	CComPtr<ID3D11SamplerState> m_blkSmp;
+	long long m_blkStageKey[16] = { LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN };
+	int m_blkStageW = 0;
+	bool m_blkTried = false, m_blkOk = false;
+	long long m_blkLastKey = LLONG_MIN, m_laserKey = LLONG_MIN;
+	HANDLE m_hLaserMap = nullptr;
+	volatile int32_t* m_pLaser = nullptr;
+	int m_laserWant = 0;
+	int m_laserT = 0, m_laserOnF = 0, m_laserOffF = 0;
+	int m_holdMs = 0;   // 2.167.0: the look-ahead hold in ms, at the film's own frame length
+	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0;   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
+	unsigned m_laserOffs = 0, m_laserOffFrames = 0, m_laserSeq = 0;
+	// 2.165.1: once a second while playing: how many shown frames had a peak, missing, lost readbacks, black, peak range
+	unsigned m_lzFrames = 0, m_lzMissing = 0, m_lzBlack = 0, m_lzLost = 0, m_lzAheadSum = 0, m_lzColN = 0, m_lzColAgeSum = 0;
+	int m_lzColAgeMax = -1;
+	int m_lzMin = INT_MAX, m_lzMax = -1;
+	DWORD m_lzTick = 0;
+	void LaserMeasure(const Tex2D_t* in, long long key);   // 2.165.3: key = the look-ahead's frame count
+	void LaserCollect();
+	void LaserUpdate(REFERENCE_TIME frameStartTime);
+	void LaserLogLine(const char* text);
 	const volatile ViewShared* m_pView = nullptr;
 	ULONGLONG m_viewRetry = 0;
 	ViewShared m_view = {};
