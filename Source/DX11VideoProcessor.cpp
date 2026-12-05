@@ -9507,7 +9507,10 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		const int T = std::max(0, m_laserT);
 		const double frMs = m_rtAvgTimePerFrame > 0 ? (double)m_rtAvgTimePerFrame / 10000.0 : 41.708;
 		const int onF = std::clamp((int)ceil(std::clamp(m_view.laserLead, 0, 3000) / frMs), 0, std::max(0, T - 1));
-		const int offF = std::clamp((int)ceil(std::clamp(m_view.laserMin, 0, 3000) / frMs), 0, std::max(0, T - 1));
+		// off early by (ms): negative = late, off only once that much of the black has been shown (the
+		// TITAN's light goes off about 0.15-0.2 s before a picture sent at the same moment: J test)
+		const int offMs = std::clamp(m_view.laserMin, -1000, 3000);
+		const int offF = offMs >= 0 ? std::clamp((int)ceil(offMs / frMs), 0, std::max(0, T - 1)) : -std::min(30, (int)ceil(-offMs / frMs));
 		auto black = [&](long long k) -> int {
 			const BlkRes& r = m_blk[(size_t)(k & 63)];
 			if (r.key != k || r.peak < 0) return -1;
@@ -9532,8 +9535,8 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			// on: go off when the frame offF ahead is black and stays black for onF frames from there
 			// (the on call can only go out once the off call is back, offF frames from now), or to the
 			// furthest frame seen when that is nearer
-			const long long a = s + offF;
-			const long long need = std::min(a + onF, hz);
+			const long long a = s + offF;   // with a late off, a black frame already shown
+			const long long need = std::min(std::max(a + onF, s), hz);
 			bool ok = black(a) == 1;
 			for (long long k = a; ok && k <= need; k++) if (black(k) != 1) ok = false;
 			want = ok ? 1 : 0;
