@@ -843,6 +843,11 @@ void CDX11VideoProcessor::ReleaseDevice()
 	for (int i = 0; i < 16; i++) { m_blkStage[i].Release(); m_blkStageKey[i] = LLONG_MIN; }
 	m_blkTried = m_blkOk = false;
 	m_blkLastKey = LLONG_MIN;
+	// 1.11.0: the DBLE level measure's device objects (made again on the next frame)
+	m_pCSDbl.Release(); m_dblBuf.Release(); m_dblUav.Release(); m_dblSmp.Release();
+	for (int i = 0; i < 8; i++) { m_dblStage[i].Release(); m_dblStageKey[i] = LLONG_MIN; }
+	m_dbTried = m_dbOk = false;
+	m_dbLastKey = LLONG_MIN;
 	DLog(L"CDX11VideoProcessor::ReleaseDevice()");
 
 	ReleaseVP();
@@ -8021,6 +8026,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 
 	ReadView();          // 2.105.0
+	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && m_view.dbleCut == 1 && !LatencyLive(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
 	ApplyAnamorphic();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_view.lens100 > 101 ? m_srcRectAna : m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -9482,6 +9488,150 @@ void CDX11VideoProcessor::LaserMeasure(const Tex2D_t* in, long long key)
 	m_blkStageKey[w] = key;
 }
 
+// 1.11.0: DBLE off at cuts, decided early. One thread per 4 x 4 patch at 3840 wide, as the black
+// measure: a count of patches at each level (the max of R, G, B, 0-255) in [0..255], and in [256] the
+// near-white (not warm) patches at 250 or more, of the finished picture as it enters the hold.
+static const char kDblHist[] = R"(
+Texture2D<float4> src : register(t0);
+SamplerState smp : register(s0);
+RWByteAddressBuffer o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const float2 px = 1.0 / float2(960.0, 540.0);
+	const float2 uv = (float2(id.xy) + 0.5) * px;
+	float3 c = src.SampleLevel(smp, uv + px * float2(-0.25, -0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, -0.25), 0).rgb
+		+ src.SampleLevel(smp, uv + px * float2(-0.25, 0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, 0.25), 0).rgb;
+	c = saturate(c * 0.25);
+	const float m = max(c.r, max(c.g, c.b));
+	const uint b = min((uint)(m * 255.0 + 0.5), 255u);
+	uint was;
+	o.InterlockedAdd(b * 4, 1u, was);
+	if (m >= 250.0 / 255.0 && (c.r - c.b) <= 0.1 * c.r) o.InterlockedAdd(1024, 1u, was);
+}
+)";
+
+// The shown frame's DBLE state: 1 = the player switches DBLE off.
+bool CDX11VideoProcessor::DbleOffShown() const
+{
+	if (!m_ClipGuard.DbleCutActive()) return false;
+	if (m_dbEarly) return m_laserShownSeq >= 0 && DbleFlag(m_laserShownSeq) >= 1;
+	return m_ClipGuard.DbleWantOff();
+}
+
+// Reads back the measurements that are ready, then gives the early model each frame in order.
+void CDX11VideoProcessor::DbleCollect()
+{
+	for (int i = 0; i < 8; i++) {
+		if (m_dblStageKey[i] == LLONG_MIN || !m_dblStage[i]) continue;
+		D3D11_MAPPED_SUBRESOURCE ms;
+		if (m_pDeviceContext->Map(m_dblStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) != S_OK) continue;
+		const UINT* h = (const UINT*)ms.pData;
+		// the level of the brightest 0.05% of the picture (518400 patches), and the tiny pure white rule
+		// (0.02% near-white at 250 or more counts as level 0.94), as ClipGuard's own measure
+		UINT acc = 0;
+		int b = 255;
+		for (; b > 0; b--) { acc += h[b]; if (acc >= 259) break; }
+		float p = (float)b / 255.0f;
+		if (h[256] >= 104) p = std::max(p, 0.94f);
+		m_pDeviceContext->Unmap(m_dblStage[i], 0);
+		DbRes& r = m_dbRes[(size_t)(m_dblStageKey[i] & 63)];
+		r.key = m_dblStageKey[i];
+		r.p = p;
+		m_dblStageKey[i] = LLONG_MIN;
+	}
+	if (m_dbProc == LLONG_MIN || m_dbLastKey == LLONG_MIN) return;
+	for (;;) {
+		const long long k = m_dbProc + 1;
+		if (k > m_dbLastKey) break;
+		const DbRes& r = m_dbRes[(size_t)(k & 63)];
+		float p;
+		if (r.key == k) p = r.p;
+		else if (m_dbLastKey - k > 6) { p = m_dbLastP; m_dbLost++; }   // never came back: as the frame before it
+		else break;
+		bool trig = false;
+		const int f = m_ClipGuard.EarlyStep(p, trig);
+		m_dbFlagKey[(size_t)(k & 63)] = k;
+		m_dbFlag[(size_t)(k & 63)] = (BYTE)f;
+		if (trig) {
+			// DBLE goes off already on the frames before this one (those not yet shown)
+			const int lead = std::clamp((int)m_view.dbleLead, 0, 22);
+			for (int j = 1; j <= lead; j++) {
+				const long long q = k - j;
+				if (q >= 0 && m_dbFlagKey[(size_t)(q & 63)] == q && m_dbFlag[(size_t)(q & 63)] == 0) m_dbFlag[(size_t)(q & 63)] = 1;
+			}
+			char t[220];
+			sprintf_s(t, "DBLE off at cuts (early): frame %lld needs the laser (DBLE level %.0f, laser was %.0f%%), seen %lld frames before it is shown (shown frame %lld), window %u, lost %u",
+				k, p * 255.0f, m_dbLaserBefore * 100.0f, m_laserShownSeq >= 0 ? k - m_laserShownSeq : -1LL, m_laserShownSeq, m_ClipGuard.DbleCutCount(), m_dbLost);
+			LaserLogLine(t);
+		}
+		m_dbLaserBefore = m_ClipGuard.EarlyLaser();
+		m_dbProc = k;
+		m_dbLastP = p;
+	}
+}
+
+void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
+{
+	if (!in || !in->pShaderResource) return;
+	if (key == m_dbLastKey) return;
+	if (!m_dbTried) {
+		m_dbTried = true;
+		CComPtr<ID3DBlob> b;
+		bool ok = SUCCEEDED(CompileShader(kDblHist, nullptr, "cs_5_0", &b)) && SUCCEEDED(m_pDevice->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pCSDbl));
+		if (ok) {
+			D3D11_BUFFER_DESC bd = { 1028, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+			ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_dblBuf));
+			if (ok) {
+				D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+				ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+				ud.Buffer.FirstElement = 0; ud.Buffer.NumElements = 257; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+				ok = SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_dblBuf, &ud, &m_dblUav));
+			}
+			D3D11_BUFFER_DESC sd = { 1028, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			for (int i = 0; i < 8 && ok; i++) ok = SUCCEEDED(m_pDevice->CreateBuffer(&sd, nullptr, &m_dblStage[i]));
+			D3D11_SAMPLER_DESC smd = {};
+			smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+			smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+			smd.MaxLOD = D3D11_FLOAT32_MAX;
+			ok = ok && SUCCEEDED(m_pDevice->CreateSamplerState(&smd, &m_dblSmp));
+		}
+		m_dbOk = ok;
+		LaserLogLine(ok ? "DBLE off at cuts: early measure ready" : "DBLE off at cuts: early measure failed to set up (ClipGuard's own 10 frames are used)");
+	}
+	if (!m_dbOk) return;
+	// a new run (the first frame, or the setting was off for a while): the early model starts fresh
+	if (m_dbLastKey == LLONG_MIN || key != m_dbLastKey + 1) {
+		for (int i = 0; i < 64; i++) { m_dbFlagKey[i] = LLONG_MIN; m_dbFlag[i] = 0; m_dbRes[i].key = LLONG_MIN; }
+		for (int i = 0; i < 8; i++) m_dblStageKey[i] = LLONG_MIN;
+		m_ClipGuard.EarlyReset();
+		m_dbLaserBefore = 1.0f;
+		m_dbProc = key - 1;
+	}
+	m_dbLastKey = key;
+	const UINT zero[4] = {};
+	m_pDeviceContext->ClearUnorderedAccessViewUint(m_dblUav, zero);
+	ID3D11ShaderResourceView* srv[1] = { in->pShaderResource };
+	ID3D11UnorderedAccessView* uav[1] = { m_dblUav };
+	ID3D11SamplerState* smp[1] = { m_dblSmp };
+	m_pDeviceContext->CSSetShader(m_pCSDbl, nullptr, 0);
+	m_pDeviceContext->CSSetShaderResources(0, 1, srv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+	m_pDeviceContext->CSSetSamplers(0, 1, smp);
+	m_pDeviceContext->Dispatch(960 / 8, (540 + 7) / 8, 1);
+	ID3D11ShaderResourceView* nsrv[1] = {};
+	ID3D11UnorderedAccessView* nuav[1] = {};
+	m_pDeviceContext->CSSetShaderResources(0, 1, nsrv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
+	const int w = m_dblStageW;
+	m_dblStageW = (m_dblStageW + 1) % 8;
+	if (m_dblStageKey[w] != LLONG_MIN) m_dbLost++;   // a readback not collected before its slot came round again
+	m_pDeviceContext->CopyResource(m_dblStage[w], m_dblBuf);
+	m_dblStageKey[w] = key;
+}
+
 // At each shown frame: the wanted laser state for the frame lead frames ahead (1 = off: black, and
 // the black lasts at least the minimum, or it is already off; 0 = on, also when not known), to the
 // player through the shared block: [0] magic, [1] want (-1 = not in use), [2] shown frame,
@@ -9575,6 +9725,17 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 	m_pLaser[3] = (int32_t)GetTickCount();
 	m_pLaser[4] = peak;
 	m_pLaser[6] = m_holdMs;   // 2.167.0: the picture's hold in ms (the player holds the sound by it)
+	{	// 1.11.0: DBLE off at cuts: the shown frame's state for the player (1 = DBLE off), and how many windows so far
+		const bool dbleOff = DbleOffShown();   // 1.11.0: decided early with the 24-frame hold
+		if (dbleOff != m_dbleOffLast) {
+			m_dbleOffLast = dbleOff;
+			char t[160];
+			sprintf_s(t, "DBLE off at cuts: want %s at shown frame %lld (window %u, off %d frames early, back on after %d)", dbleOff ? "OFF" : "on", m_laserShownSeq, m_ClipGuard.DbleCutCount(), m_view.dbleLead, m_view.dbleBack);
+			LaserLogLine(t);
+		}
+		m_pLaser[7] = dbleOff ? 1 : 0;
+		m_pLaser[8] = (int32_t)m_ClipGuard.DbleCutCount();
+	}
 	m_pLaser[5] = (int32_t)++m_laserSeq;
 	m_pLaser[0] = 0x4C415352;   // "LASR"
 }
@@ -10889,6 +11050,13 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			StepSetting();
 			const bool bPqOut = (m_currentSwapChainColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 			const bool bBypass = bPqOut || m_bHDRPassthroughRaw;
+			{	// 1.11.0: DBLE off at cuts, decided early (needs the hold longer than ClipGuard's own 12 frames)
+				const int hold = m_ClipGuard.HoldFrames();
+				m_dbEarly = !bBypass && m_ClipGuard.DbleCutActive() && hold > 12 && (!m_dbTried || m_dbOk);
+				if (m_dbEarly) DbleCollect();
+				// the frame whose measurement BeginFrame reads now: sent to ClipGuard two frames ago, hold - 12 frames old then
+				m_ClipGuard.SetDbleExt(m_dbEarly, m_dbEarly && DbleFlag(m_cgSeq - 1 - (long long)(hold - 12)) == 2);
+			}
 			m_ClipGuard.BeginFrame(bBypass, (m_bMLFeaturesReady && m_MLMeanNitsRaw > 0.0f) ? m_MLMeanNitsRaw : -1.0f);
 			{
 				// Banner "Skipped": nothing counts until 10 s have been played
@@ -10973,6 +11141,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
 					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
+					if (!second && m_dbEarly) DbleMeasure(pInputTexture, seqNew);   // 1.11.0: DBLE off at cuts: the new frame's DBLE level
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
 						m_rtClipGuardShownDelay = (REFERENCE_TIME)la * m_rtAvgTimePerFrame;
@@ -13083,6 +13252,7 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 				} else if (m_ClipGuard.Measured()) {
 					const float rp = m_ClipGuard.RampPct();
 					g.items.push_back({ rp < 99.5f ? std::format(L"Laser {:.0f}%, clips above {:.0f}", rp, m_ClipGuard.ClipLevel()) : std::wstring(L"Laser 100%, no clipping"), rp < 99.5f ? 1 : 0 });
+					if (DbleOffShown()) g.items.push_back({ L"DBLE off (cut)", 1 });   // 1.11.0
 					g.items.push_back({ std::format(L"DBLE level {:.0f}", m_ClipGuard.DbleLevel()), 0 });
 					g.items.push_back({ CgLookAheadText(ci), 0 });
 				} else {

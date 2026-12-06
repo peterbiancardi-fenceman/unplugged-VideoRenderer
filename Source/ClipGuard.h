@@ -1164,6 +1164,73 @@ public:
 	float m_rampFallL0 = 1.0f;
 	float m_rampCeil = 1.0f, m_rampKnee = 1.0f, m_rampKeep = 2.0f;
 	float m_dbleP = 1.0f;   // the level of the brightest 0.05% of the picture (what DBLE goes by)
+	// 1.11.0: DBLE off at cuts (Titan Noir Max DBLE High (Predictive), files with look-ahead). When a
+	// measured frame needs kDcGap more laser than DBLE will have ready, the player switches DBLE off
+	// over adb (IDisplayManager 172) from m_dcLead frames before that frame is shown until m_dcBack
+	// frames after it, and the model takes the laser as full there (no squeeze). The frames before it
+	// are queued already, so their snaps are marked (at most Lead() of them are still to be shown).
+	static constexpr float kDcGap = 0.10f;   // laser, share of full
+	bool m_dcSet = false;                    // the player's settings (ViewShared dbleCut / dbleLead / dbleBack)
+	int  m_dcLead = 0, m_dcBack = 0;
+	int  m_dcWin = 0;                        // frames of the window still to come
+	bool m_dcHold = false;                   // this measured frame is inside the window
+	bool m_dcTrig = false;                   // this measured frame started one
+	unsigned m_dcCount = 0;
+	void SetDbleCut(bool on, int lead, int back) { m_dcSet = on; m_dcLead = std::clamp(lead, 0, kMaxLead); m_dcBack = std::clamp(back, 0, 72); }
+	bool DbleCutActive() const { return m_dcSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
+	bool DbleWantOff() const { return DbleCutActive() && m_snapCount > 0 && ShownSnap().dbleOff; }   // the shown frame's state
+	unsigned DbleCutCount() const { return m_dcCount; }
+	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
+	// it enters the hold (the level of its brightest 0.05%, DX11VideoProcessor's DbleMeasure) and runs this
+	// small copy of the DBLE High laser model on it, so a window can start up to about 22 frames before the
+	// frame that needs the laser is shown. The main model above is then only told which measured frames
+	// are inside a window (SetDbleExt); with a shorter hold it decides by itself, at most 10 frames early.
+	bool m_dcExt = false, m_dcExtHold = false;
+	void SetDbleExt(bool use, bool hold) { m_dcExt = use; m_dcExtHold = use && hold; }
+	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f; bool rising = false, falling = false, have = false; int win = 0; };
+	DcEarly m_de;
+	void EarlyReset() { m_de = DcEarly(); }
+	float EarlyLaser() const { return m_de.L; }
+	// One frame, in order, as it enters the hold: p = the level of its brightest 0.05% (0-1). Returns 2 when
+	// the frame is inside a window (DBLE off, laser full), 0 when not; trig: this frame starts a window.
+	int EarlyStep(float p, bool& trig)
+	{
+		DcEarly& e = m_de;
+		trig = false;
+		if (!e.have || std::fabs(p - e.ps) > 0.15f) e.ps = p;   // the start, or a jump (a cut): at once
+		else if (std::fabs(p - e.ps) > kDbleHold) e.ps += kDbleRate * (p - e.ps);
+		e.have = true;
+		const float tgt = std::clamp(std::pow(std::max(e.ps, 0.0f), kRampGamma), kLaserFloor, 1.0f);
+		bool hold = false;
+		if (e.win > 0) { e.win--; hold = true; }
+		else if (tgt - e.L >= kDcGap) { e.win = std::max(m_dcBack - 1, 0); hold = true; trig = true; m_dcCount++; }
+		if (hold) {
+			e.L = 1.0f;
+			e.rising = false;
+			e.falling = false;
+		} else if (tgt < e.L - 0.001f) {
+			e.rising = false;
+			if (!e.falling) { e.falling = true; e.fallL0 = e.L; }
+			const float rate = std::max(0.02f, (e.fallL0 - tgt) / kRampFallDur);
+			e.L = std::max(tgt, e.L - rate * kRampDt);
+		} else if (tgt > e.L + 0.001f) {
+			e.falling = false;
+			if (!e.rising) {
+				e.rising = true;
+				e.L0 = e.L;
+				e.T = 0.0f;
+				const float a = (1.0f - e.L0) / 0.75f;
+				e.Dur = std::max(0.1f, kRampRise * a * a);
+			}
+			e.T += kRampDt;
+			e.L = std::min(tgt, e.L0 + (1.0f - e.L0) * RampShape(e.T / e.Dur));
+			if (e.L >= tgt - 0.001f) e.rising = false;
+		} else {
+			e.rising = false;
+			e.falling = false;
+		}
+		return hold ? 2 : 0;
+	}
 	float m_dblePs = 1.0f;  // 2.47.1: the same, smoothed: wobbles under kDbleHold are ignored, real changes followed over about half a second
 	static constexpr float kDbleHold = 0.03f;
 	static constexpr float kDbleRate = 0.15f;   // per frame
@@ -1173,6 +1240,7 @@ public:
 		m_rampTick = GetTickCount64();
 		if (!MeasuredMode() || !m_haveMeasure || m_outputPQ) {
 			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f;
+			m_dcWin = 0; m_dcHold = false; m_dcTrig = false;   // 1.11.0
 			m_rampCeil = m_rampKnee = 1.0f;
 			m_rampKeep = 2.0f;
 			return;
@@ -1181,7 +1249,19 @@ public:
 		if (m_cutFrame) m_dblePs = m_dbleP;
 		else if (std::fabs(m_dbleP - m_dblePs) > kDbleHold) m_dblePs += kDbleRate * (m_dbleP - m_dblePs);
 		const float tgt = RampTarget(m_dblePs);
-		if (tgt < m_rampL - 0.001f) {
+		// 1.11.0: DBLE off at cuts: a frame that needs kDcGap more laser than DBLE has ready starts a
+		// window of m_dcBack frames with DBLE off; inside it the laser is full, so nothing is squeezed
+		m_dcTrig = false;
+		if (!DbleCutActive()) { m_dcWin = 0; m_dcHold = false; }
+		else if (m_dcExt) { m_dcWin = 0; m_dcHold = m_dcExtHold; }   // 1.11.0: decided as the frame entered the hold
+		else if (m_dcWin > 0) { m_dcWin--; m_dcHold = true; }
+		else if (tgt - m_rampL >= kDcGap) { m_dcWin = std::max(m_dcBack - 1, 0); m_dcHold = true; m_dcTrig = true; m_dcCount++; }
+		else m_dcHold = false;
+		if (m_dcHold) {
+			m_rampL = 1.0f;
+			m_rampRising = false;
+			m_rampFalling = false;
+		} else if (tgt < m_rampL - 0.001f) {
 			m_rampRising = false;
 			// 2.60.0: a steady fall that reaches the new level in kRampFallDur (measured).
 			if (!m_rampFalling) { m_rampFalling = true; m_rampFallL0 = m_rampL; }
@@ -1314,6 +1394,7 @@ public:
 		// smoothing), whether it starts a scene, and its graded spot target.
 		float target = 0.0f, smooth = 0.0f;
 		bool  cut = false;
+		bool  dbleOff = false;   // 1.11.0: DBLE off at cuts: DBLE is switched off while this frame shows
 		float gradeTarget[kMaxCellsX * kMaxCellsY] = {};
 	};
 
@@ -1345,6 +1426,13 @@ public:
 		// shown again; the keep stays off, as in every build tested since 2.47.1.
 		sn.rampKeep = 2.0f;
 		sn.dbleP = m_dblePs;
+		// 1.11.0: DBLE off at cuts: this frame's state, and DBLE off already on the m_dcLead frames before
+		// the one that started the window (m_snapCount: the snaps queued before this one)
+		sn.dbleOff = m_dcHold;
+		if (m_dcTrig) {
+			for (int k = 1; k <= m_dcLead && k <= m_snapCount; k++)
+				m_snap[(m_snapHead + kMaxLead + 1 - k) % (kMaxLead + 1)].dbleOff = true;
+		}
 		sn.target = m_targetRaw; sn.smooth = std::max(m_smooth, 0.0f); sn.cut = m_cutFrame;
 		{
 			const size_t nc = (size_t)m_cx * m_cy;

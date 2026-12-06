@@ -975,7 +975,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; };   // 1.9.0: laserLead / laserMin / laserOffVp in frames (negative = late); laserVp 1 = Video Processor too; laserShort = shortest black switched, ms   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; };   // 1.11.0: DBLE off at cuts (dbleCut 1 = on), off dbleLead frames before the frame that needs the laser, back on dbleBack frames after it   // 1.9.0: laserLead / laserMin / laserOffVp in frames (negative = late); laserVp 1 = Video Processor too; laserShort = shortest black switched, ms   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1040,6 +1040,7 @@ private:
 	int m_holdMs = 0;   // 2.167.0: the look-ahead hold in ms, at the film's own frame length
 	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0, m_laserNoOffUntil = -1;   // 1.9.0: m_laserNoOffUntil = the first picture frame after a black that was relit   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
 	unsigned m_laserOffs = 0, m_laserOffFrames = 0, m_laserSeq = 0;
+	bool m_dbleOffLast = false;   // 1.11.0: DBLE off at cuts: the state last published (for laser.log)
 	// 2.165.1: once a second while playing: how many shown frames had a peak, missing, lost readbacks, black, peak range
 	unsigned m_lzFrames = 0, m_lzMissing = 0, m_lzBlack = 0, m_lzLost = 0, m_lzAheadSum = 0, m_lzColN = 0, m_lzColAgeSum = 0;
 	int m_lzColAgeMax = -1;
@@ -1048,6 +1049,28 @@ private:
 	void LaserMeasure(const Tex2D_t* in, long long key);   // 2.165.3: key = the look-ahead's frame count
 	void LaserCollect();
 	void LaserUpdate(REFERENCE_TIME frameStartTime);
+	// 1.11.0: DBLE off at cuts, decided early: each frame's DBLE level (the level of its brightest 0.05%)
+	// measured as it enters the hold, with its own compute shader, buffers and readback slots (the black
+	// measure above is not touched). m_dbFlag: 0 DBLE on, 1 DBLE off (before the frame that needs the
+	// laser), 2 DBLE off and the model takes the laser as full; by frame count, like m_blk.
+	struct DbRes { long long key = LLONG_MIN; float p = 1.0f; };
+	DbRes m_dbRes[64];
+	long long m_dbFlagKey[64] = {};
+	BYTE m_dbFlag[64] = {};
+	CComPtr<ID3D11ComputeShader> m_pCSDbl;
+	CComPtr<ID3D11Buffer> m_dblBuf, m_dblStage[8];
+	CComPtr<ID3D11UnorderedAccessView> m_dblUav;
+	CComPtr<ID3D11SamplerState> m_dblSmp;
+	long long m_dblStageKey[8] = { LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN, LLONG_MIN };
+	int m_dblStageW = 0;
+	bool m_dbTried = false, m_dbOk = false, m_dbEarly = false;
+	long long m_dbLastKey = LLONG_MIN, m_dbProc = LLONG_MIN;   // the newest frame measured; the newest one the early model has taken
+	float m_dbLastP = 1.0f, m_dbLaserBefore = 1.0f;   // the early model's laser before the frame it is given (for laser.log)
+	unsigned m_dbLost = 0;
+	void DbleMeasure(const Tex2D_t* in, long long key);
+	void DbleCollect();
+	int  DbleFlag(long long key) const { return (key >= 0 && m_dbFlagKey[(size_t)(key & 63)] == key) ? (int)m_dbFlag[(size_t)(key & 63)] : 0; }
+	bool DbleOffShown() const;
 	void LaserLogLine(const char* text);
 	const volatile ViewShared* m_pView = nullptr;
 	ULONGLONG m_viewRetry = 0;
