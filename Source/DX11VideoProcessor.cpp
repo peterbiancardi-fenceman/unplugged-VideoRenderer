@@ -8027,6 +8027,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	ReadView();          // 2.105.0
 	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && m_view.dbleCut == 1 && !LatencyLive(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
+	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !LatencyLive(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
 	ApplyAnamorphic();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_view.lens100 > 101 ? m_srcRectAna : m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -8093,7 +8094,6 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 			d3d11rect.InvalidateDeviceObjects();
 
 			nTearingPos = (nTearingPos + 7) % szWindow.cx;
-	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !LatencyLive(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
 		}
 	}
 #endif

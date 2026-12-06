@@ -1180,9 +1180,6 @@ public:
 	bool DbleCutActive() const { return m_dcSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
 	bool DbleWantOff() const { return DbleCutActive() && m_snapCount > 0 && ShownSnap().dbleOff; }   // the shown frame's state
 	unsigned DbleCutCount() const { return m_dcCount; }
-	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
-	// it enters the hold (the level of its brightest 0.05%, DX11VideoProcessor's DbleMeasure) and runs this
-	// small copy of the DBLE High laser model on it, so a window can start up to about 22 frames before the
 	// 1.12.0: DBLE only in dark scenes (TITAN, test). The scene is dark while the level DBLE goes by (the
 	// brightest 0.05%, smoothed: the banner's DBLE level) is under the player's threshold. DBLE is wanted
 	// off once the level has stayed at or over it for kDdOffFrames frames in a row (2.171.1: 3 s, so a dark scene passing a window keeps DBLE on), and on again once it has
@@ -1201,6 +1198,9 @@ public:
 	bool DbleDarkActive() const { return m_ddSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
 	bool DbleDarkOff() const { return DbleDarkActive() && m_snapCount > 0 && ShownSnap().ddOff; }   // the shown frame's state
 	int  DbleDarkBelow() const { return (int)(m_ddBelow * 255.0f + 0.5f); }
+	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
+	// it enters the hold (the level of its brightest 0.05%, DX11VideoProcessor's DbleMeasure) and runs this
+	// small copy of the DBLE High laser model on it, so a window can start up to about 22 frames before the
 	// frame that needs the laser is shown. The main model above is then only told which measured frames
 	// are inside a window (SetDbleExt); with a shorter hold it decides by itself, at most 10 frames early.
 	bool m_dcExt = false, m_dcExtHold = false;
@@ -1259,12 +1259,12 @@ public:
 		if (!MeasuredMode() || !m_haveMeasure || m_outputPQ) {
 			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f;
 			m_dcWin = 0; m_dcHold = false; m_dcTrig = false;   // 1.11.0
+			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 1.12.0
 			m_rampCeil = m_rampKnee = 1.0f;
 			m_rampKeep = 2.0f;
 			return;
 		}
 		// 2.47.2: a scene cut jumps straight to the new shot's level; smoothing is only for wobbles within a shot.
-			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 1.12.0
 		if (m_cutFrame) m_dblePs = m_dbleP;
 		else if (std::fabs(m_dbleP - m_dblePs) > kDbleHold) m_dblePs += kDbleRate * (m_dbleP - m_dblePs);
 		const float tgt = RampTarget(m_dblePs);
@@ -1423,6 +1423,7 @@ public:
 		float target = 0.0f, smooth = 0.0f;
 		bool  cut = false;
 		bool  dbleOff = false;   // 1.11.0: DBLE off at cuts: DBLE is switched off while this frame shows
+		bool  ddOff = false;     // 1.12.0: DBLE only in dark scenes: DBLE is wanted off while this frame shows
 		float gradeTarget[kMaxCellsX * kMaxCellsY] = {};
 	};
 
@@ -1431,7 +1432,6 @@ public:
 		const int lead = Lead();
 		if (lead != m_snapLead || m_grid != m_snapGrid) {
 			m_snapLead = lead;
-		bool  ddOff = false;     // 1.12.0: DBLE only in dark scenes: DBLE is wanted off while this frame shows
 			m_snapGrid = m_grid;
 			m_snapCount = 0;
 		}
