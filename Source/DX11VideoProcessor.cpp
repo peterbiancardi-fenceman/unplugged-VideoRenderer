@@ -8093,6 +8093,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 			d3d11rect.InvalidateDeviceObjects();
 
 			nTearingPos = (nTearingPos + 7) % szWindow.cx;
+	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !LatencyLive(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
 		}
 	}
 #endif
@@ -9515,6 +9516,7 @@ void main(uint3 id : SV_DispatchThreadID)
 // The shown frame's DBLE state: 1 = the player switches DBLE off.
 bool CDX11VideoProcessor::DbleOffShown() const
 {
+	if (m_ClipGuard.DbleDarkOff()) return true;   // 1.12.0: DBLE only in dark scenes: not a dark scene
 	if (!m_ClipGuard.DbleCutActive()) return false;
 	if (m_dbEarly) return m_laserShownSeq >= 0 && DbleFlag(m_laserShownSeq) >= 1;
 	return m_ClipGuard.DbleWantOff();
@@ -9729,8 +9731,11 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		const bool dbleOff = DbleOffShown();   // 1.11.0: decided early with the 24-frame hold
 		if (dbleOff != m_dbleOffLast) {
 			m_dbleOffLast = dbleOff;
-			char t[160];
-			sprintf_s(t, "DBLE off at cuts: want %s at shown frame %lld (window %u, off %d frames early, back on after %d)", dbleOff ? "OFF" : "on", m_laserShownSeq, m_ClipGuard.DbleCutCount(), m_view.dbleLead, m_view.dbleBack);
+			char t[260];
+			if (m_ClipGuard.DbleDarkActive())   // 1.12.0
+				sprintf_s(t, "DBLE: want %s at shown frame %lld (dark scenes only: DBLE level %.0f, dark below %d, %s; cut windows %u)", dbleOff ? "OFF" : "on", m_laserShownSeq, m_ClipGuard.DbleLevel(), m_ClipGuard.DbleDarkBelow(), m_ClipGuard.DbleDarkOff() ? "not a dark scene" : "dark scene", m_ClipGuard.DbleCutCount());
+			else
+				sprintf_s(t, "DBLE off at cuts: want %s at shown frame %lld (window %u, off %d frames early, back on after %d)", dbleOff ? "OFF" : "on", m_laserShownSeq, m_ClipGuard.DbleCutCount(), m_view.dbleLead, m_view.dbleBack);
 			LaserLogLine(t);
 		}
 		m_pLaser[7] = dbleOff ? 1 : 0;
@@ -13251,8 +13256,9 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 					g.items.push_back({ L"No video: prediction paused", 0 });
 				} else if (m_ClipGuard.Measured()) {
 					const float rp = m_ClipGuard.RampPct();
-					g.items.push_back({ rp < 99.5f ? std::format(L"Laser {:.0f}%, clips above {:.0f}", rp, m_ClipGuard.ClipLevel()) : std::wstring(L"Laser 100%, no clipping"), rp < 99.5f ? 1 : 0 });
-					if (DbleOffShown()) g.items.push_back({ L"DBLE off (cut)", 1 });   // 1.11.0
+					g.items.push_back({ rp < 99.5f ? std::format(L"Laser {:.0f}%, clips above {:.0f}", rp, m_ClipGuard.ClipLevel()) : std::wstring(DbleOffShown() ? L"ClipGuard idle (DBLE off)" : L"Laser 100%, no clipping"), rp < 99.5f ? 1 : 0 });   // 1.12.0: says so while DBLE is off
+					if (DbleOffShown()) g.items.push_back({ m_ClipGuard.DbleDarkOff() ? std::format(L"DBLE off (not dark: {} or more)", m_ClipGuard.DbleDarkBelow()) : std::wstring(L"DBLE off (cut)"), 1 });   // 1.11.0
+					else if (m_ClipGuard.DbleDarkActive()) g.items.push_back({ std::format(L"DBLE on (dark: under {})", m_ClipGuard.DbleDarkBelow()), 0 });   // 1.12.0
 					g.items.push_back({ std::format(L"DBLE level {:.0f}", m_ClipGuard.DbleLevel()), 0 });
 					g.items.push_back({ CgLookAheadText(ci), 0 });
 				} else {
@@ -13441,14 +13447,14 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 		const int colsY = by0 + padY + bhB + u * 9 / 10;
 		const int bh = std::max((colsY - by0) + colsH + u / 2, sBh);
 		sBh = bh;
-		fill(bx0, by0, bx1, by0 + bh, cPanel);
-		fill(bx0, by0 + bh - std::max(2, u / 8), bx1, by0 + bh, cAccent);
+		// 1.12.0: the banner is a floating rounded bar with a thin edge (was a full-width square panel with an accent line under it)
+		fillRound(bx0 + u / 2, by0 + u / 4, bx1 - u / 2, by0 + bh, u, cPanel);
+		edgeRound(bx0 + u / 2, by0 + u / 4, bx1 - u / 2, by0 + bh, u, std::max(1, u / 12), cRule);
 
 		auto badgeW = [&](CD3D11Font& f, int fh, const InfoBadge& b) { return std::max(width(f, b.t), b.wide.empty() ? 0 : width(f, b.wide)) + fh * 4 / 5; };
 		auto badge = [&](CD3D11Font& f, int fh, int x, int y, int h, const InfoBadge& b) {
 			const int w = badgeW(f, fh, b);
-			fillRound(x, y, x + w, y + h, u / 2, b.hot ? cOrange : cSelBar);
-			edgeRound(x, y, x + w, y + h, u / 2, std::max(2, u / 9), cWhite);
+			fillRound(x, y, x + w, y + h, h / 2, b.hot ? cOrange : cSelBar);   // 1.12.0: a pill, no white edge
 			text(f, x + (w - width(f, b.t)) / 2, y + (h - fh * 5 / 4) / 2, b.hot ? cInk : cTextSel, b.t);
 			return x + w;
 		};
@@ -13474,19 +13480,14 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 		}
 		{
 			int y = colsY;
-			const int tsz = hG * 3 / 5;
 			for (size_t b = 0; b < kBands; b++) {
 				const int yBot = y + headH + bandRows[b] * rowH;
 				// the rules between the columns, at the same places on both rows
-				for (int c = 1; c < kCols; c++) {
-					const int xr = bx0 + padX + c * (colWAll + gapC) - gapC / 2;
-					fill(xr, y + u / 4, xr + std::max(1, u / 12), yBot - u / 4, cRule);
-				}
+				// 1.12.0: no rules between the columns
 				for (const size_t gi : bands[b]) {
 					const InfoGroup& g = groups[gi];
 					const int x = bx0 + padX + (slotOf[gi] % kCols) * (colWAll + gapC);
-					tri(x, y + (hG * 5 / 4 - tsz) / 2, tsz, cAccent);
-					text(fG, x + tsz + hG / 3, y, cAccent, fit(fG, g.name, colWAll - tsz - hG / 3));
+					text(fG, x, y, cSub, fit(fG, g.name, colWAll));   // 1.12.0: a plain grey label (was an accent heading with a triangle)
 					int iy = y + headH;
 					int n = 0;
 					for (const auto& it : g.items) {
@@ -13494,8 +13495,7 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 						int ix = x;
 						if (it.k == 4) {
 							// 1.3.0: a sub-heading inside the column, like the group's own
-							text(fG, x + tsz + hG / 3, iy + (rowH - hG * 5 / 4) / 2, cAccent, it.t);
-							tri(x, iy + (rowH - tsz) / 2, tsz, cAccent);
+							text(fG, x, iy + (rowH - hG * 5 / 4) / 2, cSub, it.t);
 							iy += rowH;
 							continue;
 						}

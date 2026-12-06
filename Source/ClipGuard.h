@@ -1183,6 +1183,24 @@ public:
 	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
 	// it enters the hold (the level of its brightest 0.05%, DX11VideoProcessor's DbleMeasure) and runs this
 	// small copy of the DBLE High laser model on it, so a window can start up to about 22 frames before the
+	// 1.12.0: DBLE only in dark scenes (TITAN, test). The scene is dark while the level DBLE goes by (the
+	// brightest 0.05%, smoothed: the banner's DBLE level) is under the player's threshold. DBLE is wanted
+	// off once the level has stayed at or over it for kDdOffFrames frames in a row (2.171.1: 3 s, so a dark scene passing a window keeps DBLE on), and on again once it has
+	// stayed under it for as many. The switch is sent when the deciding frame is shown; the projector
+	// takes about 0.55 s (off) / 0.66 s (on) by its own clock, more over adb (speed test, 6 Dec 2026). The
+	// model takes the laser as full (no squeeze) from kDdOffLag frames after the frame that decided off
+	// (late on purpose: squeezing a moment too long only dims, not squeezing too early clips) until
+	// kDdOnLag frames after the frame that decided on (early on purpose, same reason).
+	static constexpr int kDdOffFrames = 72, kDdOnFrames = 24, kDdOffLag = 20, kDdOnLag = 12;
+	bool  m_ddSet = false;      // the player's setting (ViewShared dbleDark: 0 = off, else the level 1-255)
+	float m_ddBelow = 0.25f;    // dark below this level (0-1)
+	bool  m_ddOff = false;      // from this measured frame on DBLE is wanted off (not a dark scene)
+	bool  m_ddFull = false;     // the model takes the laser as full for this measured frame
+	int   m_ddRun = 0, m_ddLag = 0;
+	void SetDbleDark(bool on, int level) { m_ddSet = on; m_ddBelow = (float)std::clamp(level, 1, 255) / 255.0f; }
+	bool DbleDarkActive() const { return m_ddSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
+	bool DbleDarkOff() const { return DbleDarkActive() && m_snapCount > 0 && ShownSnap().ddOff; }   // the shown frame's state
+	int  DbleDarkBelow() const { return (int)(m_ddBelow * 255.0f + 0.5f); }
 	// frame that needs the laser is shown. The main model above is then only told which measured frames
 	// are inside a window (SetDbleExt); with a shorter hold it decides by itself, at most 10 frames early.
 	bool m_dcExt = false, m_dcExtHold = false;
@@ -1246,6 +1264,7 @@ public:
 			return;
 		}
 		// 2.47.2: a scene cut jumps straight to the new shot's level; smoothing is only for wobbles within a shot.
+			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 1.12.0
 		if (m_cutFrame) m_dblePs = m_dbleP;
 		else if (std::fabs(m_dbleP - m_dblePs) > kDbleHold) m_dblePs += kDbleRate * (m_dbleP - m_dblePs);
 		const float tgt = RampTarget(m_dblePs);
@@ -1257,7 +1276,16 @@ public:
 		else if (m_dcWin > 0) { m_dcWin--; m_dcHold = true; }
 		else if (tgt - m_rampL >= kDcGap) { m_dcWin = std::max(m_dcBack - 1, 0); m_dcHold = true; m_dcTrig = true; m_dcCount++; }
 		else m_dcHold = false;
-		if (m_dcHold) {
+		// 1.12.0: DBLE only in dark scenes
+		if (!DbleDarkActive()) { m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0; }
+		else {
+			const bool dark = m_dblePs < m_ddBelow;
+			if (dark == m_ddOff) {   // the picture is on the other side of the line from DBLE's state
+				if (++m_ddRun >= (dark ? kDdOnFrames : kDdOffFrames)) { m_ddOff = !dark; m_ddRun = 0; m_ddLag = m_ddOff ? kDdOffLag : kDdOnLag; }
+			} else m_ddRun = 0;
+			if (m_ddLag > 0 && --m_ddLag == 0) m_ddFull = m_ddOff;
+		}
+		if (m_dcHold || m_ddFull) {
 			m_rampL = 1.0f;
 			m_rampRising = false;
 			m_rampFalling = false;
@@ -1403,6 +1431,7 @@ public:
 		const int lead = Lead();
 		if (lead != m_snapLead || m_grid != m_snapGrid) {
 			m_snapLead = lead;
+		bool  ddOff = false;     // 1.12.0: DBLE only in dark scenes: DBLE is wanted off while this frame shows
 			m_snapGrid = m_grid;
 			m_snapCount = 0;
 		}
@@ -1429,6 +1458,7 @@ public:
 		// 1.11.0: DBLE off at cuts: this frame's state, and DBLE off already on the m_dcLead frames before
 		// the one that started the window (m_snapCount: the snaps queued before this one)
 		sn.dbleOff = m_dcHold;
+		sn.ddOff = m_ddOff;   // 1.12.0
 		if (m_dcTrig) {
 			for (int k = 1; k <= m_dcLead && k <= m_snapCount; k++)
 				m_snap[(m_snapHead + kMaxLead + 1 - k) % (kMaxLead + 1)].dbleOff = true;
@@ -1801,6 +1831,28 @@ public:
 		static int have = -1;   // -1 = not checked yet
 		if (have < 0) {
 			have = 0;
+			{	// 1.12.0: Inter shipped with the player (fonts folder beside the filters folder, or beside this module): loaded for this process only
+				static int anchor = 0;
+				HMODULE hm = nullptr;
+				wchar_t path[MAX_PATH] = {};
+				if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&anchor, &hm) && hm
+					&& GetModuleFileNameW(hm, path, MAX_PATH) > 0) {
+					std::wstring dir(path);
+					const size_t cut = dir.find_last_of(L"\\/");
+					if (cut != std::wstring::npos) {
+						dir.resize(cut);
+						const std::wstring tries[2] = { dir + L"\\..\\fonts\\", dir + L"\\fonts\\" };
+						for (const auto& d : tries) {
+							if (AddFontResourceExW((d + L"Inter-Regular.ttf").c_str(), FR_PRIVATE, nullptr) > 0) {
+								AddFontResourceExW((d + L"Inter-Bold.ttf").c_str(), FR_PRIVATE, nullptr);
+								have = 1;
+								break;
+							}
+						}
+					}
+				}
+			}
+			if (have == 1) return L"Inter";
 			CComPtr<IDWriteFactory> pFactory;
 			if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&pFactory))) && pFactory) {
 				CComPtr<IDWriteFontCollection> pFonts;
