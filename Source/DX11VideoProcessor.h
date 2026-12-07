@@ -984,6 +984,17 @@ private:
 	CComPtr<ID3D11Texture2D> m_rifeTex[2], m_rifeMid;   // the last two finished pictures, the one in between
 	CComPtr<ID3D11ShaderResourceView> m_rifeSrv[2];
 	CComPtr<ID3D11UnorderedAccessView> m_rifeMidUav;
+	// 2.182.0: RIFE with an 8-bit output (Output bit depth 8-bit). The frames kept are the 8-bit back buffer's;
+	// the picture in between is still made 10-bit (the same texture as with a 10-bit output) and reaches the
+	// back buffer through a small pass that dithers it to 8-bit with the renderer's own dither texture, as the
+	// final pass does for the real frames. A 10-bit output is copied straight across, as before.
+	CComPtr<ID3D11ShaderResourceView> m_rifeMidSrv;
+	CComPtr<ID3D11PixelShader> m_pPSRifeOut8;
+	CComPtr<ID3D11Buffer> m_rifeOut8CB;
+	bool m_rifeOut8 = false;
+	DXGI_FORMAT m_rifeFmt = DXGI_FORMAT_UNKNOWN;   // the back buffer's format the textures were made for
+	bool RifeOut8Init();
+	void RifeOut8Draw(ID3D11Texture2D* pBackBuffer);
 	int m_rifeCur = 0;                  // which of the two holds this frame's picture
 	bool m_rifeHavePrev = false;        // the other one holds the frame before it
 	REFERENCE_TIME m_rifeLastT = INVALID_TIME;

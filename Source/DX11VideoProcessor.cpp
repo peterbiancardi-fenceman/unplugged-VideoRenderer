@@ -845,6 +845,9 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_blkLastKey = LLONG_MIN;
 	// 1.11.0: the DBLE level measure's device objects (made again on the next frame)
 	m_pCSDbl.Release(); m_dblBuf.Release(); m_dblUav.Release(); m_dblSmp.Release();
+	// 2.182.0: RIFE's 8-bit output pass (its textures are made again on the next frame; a 10-bit output is left as it was)
+	if (m_rifeOut8) m_rifeFmt = DXGI_FORMAT_UNKNOWN;
+	m_pPSRifeOut8.Release(); m_rifeOut8CB.Release(); m_rifeMidSrv.Release(); m_rifeOut8 = false;
 	for (int i = 0; i < 8; i++) { m_dblStage[i].Release(); m_dblStageKey[i] = LLONG_MIN; }
 	m_dbTried = m_dbOk = false;
 	m_dbLastKey = LLONG_MIN;
@@ -8138,7 +8141,8 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	g_bPresent = true;
 	if (rifeMid && locked && m_flN == 2) {
-		m_pDeviceContext->CopyResource(pBackBuffer, m_rifeMid);
+		if (m_rifeOut8) RifeOut8Draw(pBackBuffer);   // 2.182.0: 8-bit output: dithered across
+		else m_pDeviceContext->CopyResource(pBackBuffer, m_rifeMid);
 		hr = m_pDXGISwapChain1->Present(1, 0);   // the picture in between: this refresh
 		CComPtr<ID3D11Texture2D> pNext;
 		if (SUCCEEDED(hr) && SUCCEEDED(m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pNext)))) {
@@ -9899,6 +9903,80 @@ bool CDX11VideoProcessor::RifeMotionGate(REFERENCE_TIME shownT)
 	return on;
 }
 
+// 2.182.0: RIFE with an 8-bit output: the 10-bit picture in between to the 8-bit back buffer, dithered
+// exactly as the final pass dithers the real frames (the same dither texture; Dither Temporal moves it).
+static const char kRifeOut8[] = R"(
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+Texture2D texDither : register(t1);
+SamplerState sampDither : register(s1);
+cbuffer C : register(b0)
+{
+	float2 ditherCoordScale;
+	float2 ditherOffset;
+	float ditherOn;
+	float3 pad;
+};
+struct PS_INPUT
+{
+	float4 Pos : SV_POSITION;
+	float2 Tex : TEXCOORD;
+};
+float4 main(PS_INPUT input) : SV_Target
+{
+	float4 pixel = tex.Sample(samp, input.Tex);
+	if (ditherOn > 0.5) {
+		float4 d = texDither.Sample(sampDither, input.Tex * ditherCoordScale + ditherOffset);
+		pixel = floor(pixel * 255.0 + d) / 255.0;
+	}
+	return pixel;
+}
+)";
+
+bool CDX11VideoProcessor::RifeOut8Init()
+{
+	if (m_pPSRifeOut8 && m_rifeOut8CB) return true;
+	if (!m_pPSRifeOut8) {
+		CComPtr<ID3DBlob> b;
+		if (FAILED(CompileShader(std::string(kRifeOut8, sizeof(kRifeOut8) - 1), nullptr, "ps_4_0", &b)) || !b
+			|| FAILED(m_pDevice->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pPSRifeOut8))) {
+			m_pFilter->LogLine("renderer: RIFE 8-bit output: the dither pass did not compile");
+			return false;
+		}
+	}
+	if (!m_rifeOut8CB) {
+		D3D11_BUFFER_DESC cbd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		if (FAILED(m_pDevice->CreateBuffer(&cbd, nullptr, &m_rifeOut8CB))) return false;
+	}
+	return true;
+}
+
+void CDX11VideoProcessor::RifeOut8Draw(ID3D11Texture2D* pBackBuffer)
+{
+	if (!pBackBuffer || !m_rifeMid || !m_rifeMidSrv || !m_pPSRifeOut8 || !m_rifeOut8CB) return;
+	Tex2D_t t;
+	t.pTexture = m_rifeMid;
+	m_rifeMid->GetDesc(&t.desc);
+	t.pShaderResource = m_rifeMidSrv;
+	const bool dith = m_bDitherActive && m_TexDither.pShaderResource;
+	FLOAT off[2] = { 0.0f, 0.0f };
+	if (dith && m_ClipGuard.TemporalDither()) {
+		m_DitherSeed = m_DitherSeed * 1664525u + 1013904223u;
+		off[0] = (float)((m_DitherSeed >> 8) % dither_size) / dither_size;
+		off[1] = (float)((m_DitherSeed >> 20) % dither_size) / dither_size;
+	}
+	const FLOAT c[8] = { (float)t.desc.Width / dither_size, (float)t.desc.Height / dither_size, off[0], off[1], dith ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+	m_pDeviceContext->UpdateSubresource(m_rifeOut8CB, 0, nullptr, c, 0, 0);
+	if (dith) {
+		m_pDeviceContext->PSSetShaderResources(1, 1, &m_TexDither.pShaderResource.p);
+		m_pDeviceContext->PSSetSamplers(1, 1, &m_pSamplerDither.p);
+	}
+	const CRect r(0, 0, (int)t.desc.Width, (int)t.desc.Height);
+	TextureCopyRect(t, pBackBuffer, r, r, m_pPSRifeOut8, m_rifeOut8CB, 0, false);
+	ID3D11ShaderResourceView* none[2] = {};
+	m_pDeviceContext->PSSetShaderResources(0, 2, none);   // the picture in between is written by RIFE again next frame
+}
+
 // Keeps this frame's finished picture and makes the one in between it and the last frame.
 // True when that one is ready (m_rifeMid).
 bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime)
@@ -9906,16 +9984,18 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 	if (!pBackBuffer) return false;
 	D3D11_TEXTURE2D_DESC bd;
 	pBackBuffer->GetDesc(&bd);
-	if (bd.Format != DXGI_FORMAT_R10G10B10A2_UNORM || bd.SampleDesc.Count != 1) {
-		if (!m_rifeTried) { m_rifeTried = true; m_pFilter->LogLine("renderer: RIFE off: needs 10-bit output (format %d)", (int)bd.Format); }
+	// 2.182.0: an 8-bit output too (Output bit depth 8-bit)
+	const bool is8 = bd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || bd.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+	if ((bd.Format != DXGI_FORMAT_R10G10B10A2_UNORM && !is8) || bd.SampleDesc.Count != 1) {
+		if (!m_rifeTried) { m_rifeTried = true; m_pFilter->LogLine("renderer: RIFE off: needs a 10-bit or 8-bit output (format %d)", (int)bd.Format); }
 		return false;
 	}
-	if (bd.Width != m_rifeW || bd.Height != m_rifeH) {
-		m_rifeW = bd.Width; m_rifeH = bd.Height;
+	if (bd.Width != m_rifeW || bd.Height != m_rifeH || bd.Format != m_rifeFmt) {
+		m_rifeW = bd.Width; m_rifeH = bd.Height; m_rifeFmt = bd.Format;
 		m_rifeTried = false;
 		m_rifeTex[0].Release(); m_rifeTex[1].Release(); m_rifeSrv[0].Release(); m_rifeSrv[1].Release();
 		RifeMotionRelease();   // 1.7.0
-		m_rifeMid.Release(); m_rifeMidUav.Release();
+		m_rifeMid.Release(); m_rifeMidUav.Release(); m_rifeMidSrv.Release(); m_rifeOut8 = false;
 		RifeReset();
 		if (m_rifeLat != 0) {   // 1.2.4: back to what it was, then set again for the new size
 			CComQIPtr<IDXGIDevice1> dxgi1(m_pDevice);
@@ -9935,10 +10015,16 @@ bool CDX11VideoProcessor::RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TI
 				made = SUCCEEDED(m_pDevice->CreateTexture2D(&td, nullptr, &m_rifeTex[i])) && SUCCEEDED(m_pDevice->CreateShaderResourceView(m_rifeTex[i], nullptr, &m_rifeSrv[i]));
 			}
 			td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+			if (is8) {   // 2.182.0: the picture in between stays 10-bit; it is dithered to the 8-bit back buffer when shown
+				td.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+				td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+			}
 			made = made && SUCCEEDED(m_pDevice->CreateTexture2D(&td, nullptr, &m_rifeMid)) && SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_rifeMid, nullptr, &m_rifeMidUav));
-			if (!made) { m_rife.Release(); m_pFilter->LogLine("renderer: RIFE off: can't make the picture textures"); }
+			if (made && is8) made = SUCCEEDED(m_pDevice->CreateShaderResourceView(m_rifeMid, nullptr, &m_rifeMidSrv)) && RifeOut8Init();
+			m_rifeOut8 = made && is8;
+			if (!made) { m_rife.Release(); m_pFilter->LogLine("renderer: RIFE off: can't make the picture textures%s", is8 ? " (8-bit output)" : ""); }
 			else {
-				m_pFilter->LogLine("renderer: RIFE ready, %ux%u, engine %ux%u%s", bd.Width, bd.Height, m_rife.Width(), m_rife.Height(), m_rife.Scaled() ? " (scaled)" : "");
+				m_pFilter->LogLine("renderer: RIFE ready, %ux%u, engine %ux%u%s%s", bd.Width, bd.Height, m_rife.Width(), m_rife.Height(), m_rife.Scaled() ? " (scaled)" : "", is8 ? ", 8-bit output (dithered)" : "");
 			}
 		} else {
 			m_pFilter->LogLine("renderer: RIFE off: %s", m_rife.Why().c_str());
