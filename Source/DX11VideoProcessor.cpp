@@ -8029,8 +8029,8 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 
 	ReadView();          // 2.105.0
-	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && m_view.dbleCut == 1 && !LatencyLive(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
-	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !LatencyLive(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
+	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && m_view.dbleCut == 1 && !CapOld(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
+	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !CapOld(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
 	ApplyAnamorphic();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_view.lens100 > 101 ? m_srcRectAna : m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -9646,11 +9646,11 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 {
 	(void)frameStartTime;   // 2.165.3: frames are counted now
 	if (!m_pLaser) {
-		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 64, L"Local\\ClipGuard_laser_v1");
-		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 64);
+		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 128, L"Local\\ClipGuard_laser_v1");   // 1.14.0: 128 (was 64)
+		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 128);
 		if (!m_pLaser) return;
 	}
-	const bool use = m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1) && m_blkOk && m_laserShownSeq >= 0;   // 2.165.3 (1.9.0: Video Processor too)
+	const bool use = m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1) && m_blkOk && m_laserShownSeq >= 0;   // 2.165.3 (1.9.0: Video Processor too)
 	int want = -1, peak = -1;
 	long long s = 0;
 	if (use) {
@@ -9666,7 +9666,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		// off early by (ms): negative = late, off only once that much of the black has been shown (the
 		// TITAN's light goes off about 0.15-0.2 s before a picture sent at the same moment: J test)
 		// 1.9.0: in frames (negative = late); the Video Processor has its own (1 frame late by default: its newest measure is a frame behind)
-		const int offF = std::clamp(LatencyLive() ? m_view.laserOffVp : m_view.laserMin, -30, std::max(0, T - 1));
+		const int offF = std::clamp(CapOld() ? m_view.laserOffVp : m_view.laserMin, -30, std::max(0, T - 1));
 		auto black = [&](long long k) -> int {
 			const BlkRes& r = m_blk[(size_t)(k & 63)];
 			if (r.key != k || r.peak < 0) return -1;
@@ -9745,6 +9745,9 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 		m_pLaser[7] = dbleOff ? 1 : 0;
 		m_pLaser[8] = (int32_t)m_ClipGuard.DbleCutCount();
 	}
+	// 1.14.0: the capture-to-screen time in this PC (ms, -1 = not capturing), for the capture card's sound
+	m_pLaser[16] = LatencyLive() ? (int32_t)std::lround(m_latTotalMs) : -1;
+	m_pLaser[17] = (int32_t)GetTickCount();
 	m_pLaser[5] = (int32_t)++m_laserSeq;
 	m_pLaser[0] = 0x4C415352;   // "LASR"
 }
@@ -11231,7 +11234,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					// 1.7.0: RIFE when moving: the new frame's motion, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
 					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
-					if (!second && m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
+					if (!second && m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
 					if (!second && m_dbEarly) DbleMeasure(pInputTexture, seqNew);   // 1.11.0: DBLE off at cuts: the new frame's DBLE level
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
@@ -11252,7 +11255,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				m_laserShownSeq = -1;
 				// 1.9.0: no look-ahead (Video Processor with it Off): the frame is shown as it comes in; laser
 				// off on black still counts and measures it (its result is back about a frame later)
-				if (!bBypass && m_view.magic == 0x56574543 && (LatencyLive() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) {
+				if (!bBypass && m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) {
 					if (!second) LaserMeasure(pInputTexture, ++m_cgSeq);
 					m_laserShownSeq = m_cgSeq;
 				}
