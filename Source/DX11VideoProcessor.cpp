@@ -8029,8 +8029,9 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 
 	ReadView();          // 2.105.0
-	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && m_view.dbleCut == 1 && !CapOld(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
-	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !CapOld(), m_view.dbleDark);   // 1.12.0: DBLE only in dark scenes (files only)
+	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && (m_view.dbleCut == 1 || m_view.dbleCut == 2) && !CapOld(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
+	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !CapOld(), m_view.dbleDark % 1000);   // 1.12.0: DBLE only in dark scenes (files only)
+	m_ClipGuard.SetEbl(m_view.magic == 0x56574543 && (m_view.dbleCut == 2 || m_view.dbleDark >= 1000));   // 1.15.0: the Valerion's EBL (dbleCut 2, dbleDark 1000 + level)
 	ApplyAnamorphic();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_view.lens100 > 101 ? m_srcRectAna : m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -9646,12 +9647,14 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 {
 	(void)frameStartTime;   // 2.165.3: frames are counted now
 	if (!m_pLaser) {
-		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 128, L"Local\\ClipGuard_laser_v1");   // 1.14.0: 128 (was 64)
-		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 128);
+		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 256, L"Local\\ClipGuard_laser_v1");   // 1.15.0: 256 (the switch plan)   // 1.14.0: 128 (was 64)
+		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 256);
 		if (!m_pLaser) return;
 	}
 	const bool use = m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1) && m_blkOk && m_laserShownSeq >= 0;   // 2.165.3 (1.9.0: Video Processor too)
 	int want = -1, peak = -1;
+	int lightPlan[13];   // 1.15.0: laser off on black for the shown frame and the 12 after it (-1 not known)
+	for (int j = 0; j < 13; j++) lightPlan[j] = -1;
 	long long s = 0;
 	if (use) {
 		s = m_laserShownSeq;   // 2.165.3: the shown frame's count (was its time / frame length)
@@ -9702,6 +9705,37 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			want = ok ? 1 : 0;
 			if (ok) m_laserBlackFromNew = a;   // 2.166.1: where this black starts
 		}
+		{	// 1.15.0: the same rules, worked out on for the next 12 frames from what is measured now (the player sends each
+			// switch ahead to the laser app with the moment its frame is shown)
+			int wPrev = want;
+			long long bFrom = (want == 1 && m_laserWant != 1) ? m_laserBlackFromNew : m_laserBlackFrom;
+			long long noOff = m_laserNoOffUntil;
+			lightPlan[0] = want;
+			for (int j = 1; j < 13; j++) {
+				const long long sj = s + j;
+				if (hz < sj) break;   // not measured that far
+				int w = 0;
+				long long bNew = bFrom;
+				if (wPrev == 1) {
+					w = 1;
+					const long long lo = std::max(bFrom, std::min(sj, hz)), hi = std::max(lo, std::min(sj + onF, hz));
+					for (long long k = lo; k <= hi; k++) if (black(k) != 1) { w = 0; noOff = k; break; }
+				}
+				else if (hz >= sj + offF) {
+					const long long a = sj + offF;
+					const int shortMs = std::clamp(m_view.laserShort, 0, 3000);
+					const int runF = shortMs > 0 ? std::max(1, (int)llround(shortMs / frMs)) - 1 : onF;
+					const long long need = std::min(std::max(a + runF, sj), hz);
+					bool ok = black(a) == 1 && a > noOff;
+					for (long long k = a; ok && k <= need; k++) if (black(k) != 1) ok = false;
+					w = ok ? 1 : 0;
+					if (ok) bNew = a;
+				}
+				if (w == 1 && wPrev != 1) bFrom = bNew;
+				wPrev = w;
+				lightPlan[j] = w;
+			}
+		}
 		m_laserOnF = onF; m_laserOffF = offF;
 		if (s != m_laserKey) {
 			m_laserKey = s;
@@ -9748,6 +9782,32 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 	// 1.14.0: the capture-to-screen time in this PC (ms, -1 = not capturing), for the capture card's sound
 	m_pLaser[16] = LatencyLive() ? (int32_t)std::lround(m_latTotalMs) : -1;
 	m_pLaser[17] = (int32_t)GetTickCount();
+	{	// 1.15.0: the switches for the shown frame and the 12 after it, so the player can send each one ahead to the laser
+		// app with the moment its frame is shown: [20] / [21] now (QPC ms), [22] the frame length (us), [23] the shown frame,
+		// [24 + j] bits 1 laser off, 2 DBLE off; 8 / 16 = each of those known
+		LARGE_INTEGER qf = {}, qc = {};
+		QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
+		const long long qms = qf.QuadPart > 0 ? (long long)((double)qc.QuadPart * 1000.0 / (double)qf.QuadPart) : 0;
+		m_pLaser[20] = (int32_t)(qms & 0xFFFFFFFF);
+		m_pLaser[21] = (int32_t)(qms >> 32);
+		m_pLaser[22] = (int32_t)(m_rtAvgTimePerFrame > 0 ? m_rtAvgTimePerFrame / 10 : 41708);
+		auto dbleAt = [&](int j) -> int {
+			if (m_laserShownSeq < 0) return -1;
+			if (j == 0) return DbleOffShown() ? 1 : 0;
+			bool dd = false, dc = false;
+			const bool hs = m_ClipGuard.SnapAhead(j, dd, dc);
+			if (m_ClipGuard.DbleDarkActive()) { if (!hs) return -1; if (dd) return 1; }
+			if (!m_ClipGuard.DbleCutActive()) return 0;
+			if (m_dbEarly) { const long long k = m_laserShownSeq + j; if (m_dbFlagKey[(size_t)(k & 63)] != k) return -1; return DbleFlag(k) >= 1 ? 1 : 0; }
+			if (!hs) return -1;
+			return dc ? 1 : 0;
+		};
+		for (int j = 0; j < 13; j++) {
+			const int l = use ? lightPlan[j] : 0, d = dbleAt(j);
+			m_pLaser[24 + j] = (l >= 0 ? (8 | l) : 0) | (d >= 0 ? (16 | (d << 1)) : 0);
+		}
+		m_pLaser[23] = (int32_t)m_laserShownSeq;
+	}
 	m_pLaser[5] = (int32_t)++m_laserSeq;
 	m_pLaser[0] = 0x4C415352;   // "LASR"
 }
@@ -13334,6 +13394,9 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 			InfoGroup h{ L"HOT SPOTS", {} };
 			g.wide = { L"Picture 100.0%, peak 100%", L"Guard 100%, white 100%", L"Strength 0.00, Normal", L"Strength 0.00, Anchor", L"Look-ahead 6 frames", L"Look-ahead 6 frames (Kaleidescape)", L"Look-ahead 6 frames (Video Processor)", L"High Performance (Video Processor)", L"Look-ahead Off", L"Normal grid", L"Titan Noir Max DBLE High (Predictive)", L"Titan Noir Max DBLE Low (Predictive)", L"Projector Universal (Reactive)", L"Laser 100%, clips above 255", L"DBLE level 255", L"Firmware V1.3.38", L"LUT: Valerion, BT.2020 BT.1886, dE 0.8, 17 Nov" };
 			h.wide = { L"16 lights, 16 dimmed", L"Hot spot 0.00, Patch", L"Hot spot 0.00, Pixel", L"Below 10.0%: holding off", L"Below 10.0%: at 100%", L"16 lamps, 16 strips", L"16 fires left alone", L"16 graded to 100%", L"No graded spots" };
+			// 1.15.0: how the TITAN's switches go: the laser app or ADB, with the last one's time
+			if (m_view.magic == 0x56574543 && m_view.appPath >= 1 && m_view.appPath <= 3)
+				g.items.push_back({ std::format(L"Laser via {}, {:.0f} ms", m_view.appPath == 1 ? L"app" : L"ADB", m_view.appMs10 / 10.0), m_view.appPath == 2 ? 2 : 0 });
 			// 2.46.0: the projector mode is always shown.
 			if (m_ClipGuard.MeasuredMode()) {
 				// 2.47.0: the measured model replaces the Guard and Hot spot rules; show what it predicts.
@@ -13356,6 +13419,14 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 				h.items.push_back({ L"Predictive model", 0 });
 			} else {
 				g.items.push_back({ L"Projector Universal (Reactive)", 0 });
+				if (m_ClipGuard.Ebl()) {   // 1.15.0: the Valerion's EBL, switched by the player
+					if (DbleOffShown()) g.items.push_back({ m_ClipGuard.DbleDarkOff() ? std::format(L"EBL off (not dark: {} or more)", m_ClipGuard.DbleDarkBelow()) : std::wstring(L"EBL off (cut)"), 1 });
+					else if (m_ClipGuard.DbleDarkActive()) g.items.push_back({ std::format(L"EBL on (dark: under {})", m_ClipGuard.DbleDarkBelow()), 0 });
+					else if (m_ClipGuard.DbleCutActive()) g.items.push_back({ L"EBL on (off at cuts)", 0 });
+					else g.items.push_back({ L"EBL: needs Look-ahead", 2 });
+					if (m_ClipGuard.DbleDarkActive() || m_ClipGuard.DbleCutActive())   // 1.15.0: the level "Dark scene below" is compared with (brightest 0.05%, 0-255)
+						g.items.push_back({ std::format(L"EBL level {:.0f}", m_ClipGuard.DbleLevel()), 0 });
+				}
 			}
 			// 2.48.0: the calibration LUT, as the renderer has it.
 			if (m_ClipGuard.Lut() != 0) {   // 2.50.0: the LUT row, not the projector

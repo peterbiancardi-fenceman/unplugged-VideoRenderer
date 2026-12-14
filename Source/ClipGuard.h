@@ -1164,6 +1164,12 @@ public:
 	float m_rampFallL0 = 1.0f;
 	float m_rampCeil = 1.0f, m_rampKnee = 1.0f, m_rampKeep = 2.0f;
 	float m_dbleP = 1.0f;   // the level of the brightest 0.05% of the picture (what DBLE goes by)
+	// 1.15.0: Titan Noir Max DBLE High (Predictive), from confirmed DBLE behaviour: the laser DBLE aims for, by area
+	// (m_dbleT, light share; m_dbleA the bright area that sets it), smoothed like m_dblePs (m_dbleTs); a rise keeps the
+	// old level on the frame that starts it (m_riseFirst: DBLE assumed a frame late, the safe side)
+	float m_dbleT = 1.0f, m_dbleA = 0.0f, m_dbleTs = 1.0f, m_riseTgt = 1.0f;
+	bool m_riseFirst = false;
+	bool HighRule() const { return m_s.projector == 1 && !m_ebl; }
 	// 1.11.0: DBLE off at cuts (Titan Noir Max DBLE High (Predictive), files with look-ahead). When a
 	// measured frame needs kDcGap more laser than DBLE will have ready, the player switches DBLE off
 	// over adb (IDisplayManager 172) from m_dcLead frames before that frame is shown until m_dcBack
@@ -1177,7 +1183,14 @@ public:
 	bool m_dcTrig = false;                   // this measured frame started one
 	unsigned m_dcCount = 0;
 	void SetDbleCut(bool on, int lead, int back) { m_dcSet = on; m_dcLead = std::clamp(lead, 0, kMaxLead); m_dcBack = std::clamp(back, 0, 72); }
-	bool DbleCutActive() const { return m_dcSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
+	// 1.15.0: Valerion EBL: the player switches the Valerion's EBL with the same decisions (any projector
+	// mode; the Titan's DBLE High model stands in for when a cut needs the laser). The picture is not
+	// squeezed by the model outside the Titan modes.
+	bool m_ebl = false;
+	void SetEbl(bool on) { m_ebl = on; }
+	bool Ebl() const { return m_ebl; }
+	bool DecideMode() const { return m_s.projector == 1 || m_ebl; }
+	bool DbleCutActive() const { return m_dcSet && m_s.enabled && DecideMode() && Lead() >= 1 && !m_outputPQ; }
 	bool DbleWantOff() const { return DbleCutActive() && m_snapCount > 0 && ShownSnap().dbleOff; }   // the shown frame's state
 	unsigned DbleCutCount() const { return m_dcCount; }
 	// 1.12.0: DBLE only in dark scenes (TITAN, test). The scene is dark while the level DBLE goes by (the
@@ -1195,7 +1208,7 @@ public:
 	bool  m_ddFull = false;     // the model takes the laser as full for this measured frame
 	int   m_ddRun = 0, m_ddLag = 0;
 	void SetDbleDark(bool on, int level) { m_ddSet = on; m_ddBelow = (float)std::clamp(level, 1, 255) / 255.0f; }
-	bool DbleDarkActive() const { return m_ddSet && m_s.enabled && m_s.projector == 1 && Lead() >= 1 && !m_outputPQ; }
+	bool DbleDarkActive() const { return m_ddSet && m_s.enabled && DecideMode() && Lead() >= 1 && !m_outputPQ; }
 	bool DbleDarkOff() const { return DbleDarkActive() && m_snapCount > 0 && ShownSnap().ddOff; }   // the shown frame's state
 	int  DbleDarkBelow() const { return (int)(m_ddBelow * 255.0f + 0.5f); }
 	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
@@ -1256,8 +1269,8 @@ public:
 	void UpdateRamp()
 	{
 		m_rampTick = GetTickCount64();
-		if (!MeasuredMode() || !m_haveMeasure || m_outputPQ) {
-			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f;
+		if ((!MeasuredMode() && !m_ebl) || !m_haveMeasure || m_outputPQ) {   // 1.15.0: the Valerion EBL decisions run in any mode
+			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f; m_dbleTs = 1.0f; m_riseFirst = false;   // 1.15.0: + m_dbleTs
 			m_dcWin = 0; m_dcHold = false; m_dcTrig = false;   // 1.11.0
 			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 1.12.0
 			m_rampCeil = m_rampKnee = 1.0f;
@@ -1267,7 +1280,13 @@ public:
 		// 2.47.2: a scene cut jumps straight to the new shot's level; smoothing is only for wobbles within a shot.
 		if (m_cutFrame) m_dblePs = m_dbleP;
 		else if (std::fabs(m_dbleP - m_dblePs) > kDbleHold) m_dblePs += kDbleRate * (m_dbleP - m_dblePs);
-		const float tgt = RampTarget(m_dblePs);
+		// 1.15.0: DBLE High: the laser by area, never under 20% (was the brightest 0.05%'s level ^ 2.15, never under 23%)
+		const bool hi = HighRule();
+		if (hi) {
+			if (m_cutFrame) m_dbleTs = m_dbleT;
+			else if (std::fabs(m_dbleT - m_dbleTs) > kDbleHold) m_dbleTs += kDbleRate * (m_dbleT - m_dbleTs);
+		}
+		const float tgt = hi ? std::clamp(m_dbleTs, 0.20f, 1.0f) : RampTarget(m_dblePs);
 		// 1.11.0: DBLE off at cuts: a frame that needs kDcGap more laser than DBLE has ready starts a
 		// window of m_dcBack frames with DBLE off; inside it the laser is full, so nothing is squeezed
 		m_dcTrig = false;
@@ -1293,8 +1312,25 @@ public:
 			m_rampRising = false;
 			// 2.60.0: a steady fall that reaches the new level in kRampFallDur (measured).
 			if (!m_rampFalling) { m_rampFalling = true; m_rampFallL0 = m_rampL; }
-			const float rate = std::max(0.02f, (m_rampFallL0 - tgt) / kRampFallDur);
+			const float rate = std::max(0.02f, (m_rampFallL0 - tgt) / (hi ? 2.5f : kRampFallDur));   // 1.15.0: High 2.5 s
 			m_rampL = std::max(tgt, m_rampL - rate * kRampDt);
+		} else if (tgt > m_rampL + 0.001f && hi) {
+			// 1.15.0: DBLE High's rise by the size of the bright area: at once for half the screen or more, about 0.6 s at
+			// 10%, about 2.5 s at 1% or less (blended on the area's log), a steady climb. The frame that starts it keeps the
+			// old level (DBLE assumed a frame late: that frame is protected).
+			m_rampFalling = false;
+			if (!m_rampRising || tgt > m_riseTgt + 0.005f) {
+				float dur = 2.5f;
+				if (m_dbleA >= 0.5f) dur = 0.0f;
+				else if (m_dbleA >= 0.1f) dur = 0.6f * (1.0f - std::log(m_dbleA / 0.1f) / std::log(5.0f));
+				else if (m_dbleA >= 0.01f) dur = 2.5f + (0.6f - 2.5f) * std::log10(m_dbleA / 0.01f);
+				m_riseFirst = !m_rampRising;
+				m_rampRising = true;
+				m_rampL0 = m_rampL; m_riseTgt = tgt; m_rampDur = dur; m_rampT = 0.0f;
+			}
+			if (m_riseFirst) m_riseFirst = false;
+			else m_rampL = m_rampDur <= kRampDt ? tgt : std::min(tgt, m_rampL + (m_riseTgt - m_rampL0) * kRampDt / m_rampDur);
+			if (m_rampL >= tgt - 0.001f) m_rampRising = false;
 		} else if (tgt > m_rampL + 0.001f) {
 			m_rampFalling = false;
 			if (!m_rampRising) {
@@ -1310,6 +1346,11 @@ public:
 		} else {
 			m_rampRising = false;
 			m_rampFalling = false;
+		}
+		if (!MeasuredMode()) {   // 1.15.0: Valerion EBL only: decisions made, the picture is not squeezed
+			m_rampCeil = m_rampKnee = 1.0f;
+			m_rampKeep = 2.0f;
+			return;
 		}
 		const bool on = m_s.enabled && m_rampL < 0.995f;
 		m_rampCeil = on ? std::pow(m_rampL, 1.0f / kRampGamma) : 1.0f;
@@ -1498,6 +1539,18 @@ public:
 			}
 		}
 		m_nNew = 0;
+	}
+
+	// 1.15.0: the snapshot j frames after the shown one (false when it isn't there yet): its DBLE states, for the
+	// player's switches sent ahead
+	bool SnapAhead(int j, bool& ddOff, bool& dbleOff) const
+	{
+		if (m_snapCount <= 0) return false;
+		const int back = std::min(m_snapLead, m_snapCount - 1) - j;
+		if (back < 0) return false;
+		const Snap& s = m_snap[(m_snapHead + kMaxLead + 1 - back) % (kMaxLead + 1)];
+		ddOff = s.ddOff; dbleOff = s.dbleOff;
+		return true;
 	}
 
 	const Snap& ShownSnap() const
@@ -2980,6 +3033,28 @@ private:
 			for (; b > 0; b--) { acc += nearPeak[b]; if (acc >= want) break; }
 			m_dbleP = (float)b / 255.0f;
 			if (whiteArea >= kDbleWhiteArea * (float)std::max(n, 1)) m_dbleP = std::max(m_dbleP, DbleWhiteP());
+		}
+		{
+			// 1.15.0: DBLE High's level by area (confirmed DBLE behaviour, white patches on a dark background): under
+			// 0.05% of the screen ignored, 0.1% pulls the laser about 82% of the way up, 1% or more all the way (blended on
+			// the area's log); each level from the top asks for its light (signal ^ 2.15) weighted by the area at it or
+			// brighter; the highest wins, never under 20%. (The tiny pure white rule above is not used for it.)
+			const float F = 0.20f, N = (float)std::max(n, 1);
+			float cum = 0.0f;
+			m_dbleT = F; m_dbleA = 0.0f;
+			for (int bb = 255; bb >= 0; bb--) {
+				cum += nearPeak[bb];
+				const float lin = std::pow((float)bb / 255.0f, kRampGamma);
+				if (lin <= F) break;
+				const float A = cum / N;
+				float s;
+				if (A < 0.0005f) s = 0.0f;
+				else if (A < 0.001f) s = 0.775f * std::log(A / 0.0005f) / std::log(2.0f);
+				else if (A < 0.01f) s = 0.775f + 0.225f * std::log10(A / 0.001f);
+				else s = 1.0f;
+				const float c = F + (lin - F) * s;
+				if (c > m_dbleT) { m_dbleT = c; m_dbleA = A; }
+			}
 		}
 		// The lights kept, for the log (F11).
 		m_logSpotN = 0;
