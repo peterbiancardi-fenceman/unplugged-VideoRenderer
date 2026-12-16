@@ -919,7 +919,7 @@ private:
 	int  m_iNeuralBanner = 0;            // banner: 0 not used, 1 running, 2 loading, 3 failed
 	CD3D11Rectangle     m_ClipGuardRect;   // ClipGuard overlay panel, bars and key caps
 	CD3D11Quadrilateral m_ClipGuardQuad;   // ClipGuard overlay icon
-	Tex2D_t  m_ClipGuardDelay[25];   // 1.8.0: 25 (Ultra High Performance holds 24)  // look-ahead: the last frames, shown 2-12 frames late
+	Tex2D_t  m_ClipGuardDelay[49];   // 1.16.0: 49 (48 frames held)  // look-ahead: the last frames, shown 2-12 frames late
 	UINT     m_ClipGuardDelayN = 0;
 	REFERENCE_TIME m_rtClipGuardShownDelay = 0;   // 2.68.0: how far the frame on screen is behind m_rtStart (look-ahead); subtitles follow it
 	// Banner "Skipped": frames skipped in the first 10 s of playback, and in
@@ -946,15 +946,37 @@ private:
 	void FrameLockStart();
 	void FrameLockStop();
 	bool FrameLockWait(REFERENCE_TIME frameStartTime, int field);
+	LONGLONG FrameLockAim(REFERENCE_TIME frameStartTime);
+	void FrameTimingLog(LONGLONG aim, bool mid);
+	LONGLONG m_ftDrawn = 0, m_ftAim = 0, m_ftTgt[32] = {};
+	UINT m_ftId[32] = {}, m_ftSeen = 0, m_ftN = 0, m_ftMiss = 0, m_ftMid = 0, m_ftUpN = 0;
+	double m_ftSum = 0.0, m_ftLo = 1e9, m_ftHi = -1e9, m_ftUpSum = 0.0, m_ftUpLo = 1e9, m_ftUpHi = -1e9;
+	ULONGLONG m_ftTick = 0;
+	// the last frame: m_flTwo its made picture was shown before it; for the skip log: drawing / waiting / showing (ms), RIFE
+	// (0 off, 1 made, 2 left out, 3 none), the laser's share on it and on the one before
+	bool m_flTwo = false;
+	double m_skDraw = 0.0, m_skWait = 0.0, m_skShow = 0.0;
+	int m_skRife = 0;
+	unsigned m_skRun = 0;
+	float m_skShare0 = 1.0f, m_skShare1 = 1.0f;
+	void OnFrameSkipped(REFERENCE_TIME film, double lateMs) override;
 	bool m_bOutGammaWas = false;         // 2.88.1
 	bool OutGammaActive() const;
 	CRect m_bnVideo;                     // 2.88.0: banner: the video rect its top was worked out for
 	float m_bnTopFrac = -1.0f;           // 2.88.0: the smallest top bar seen in this film (-1 none yet)
 	float m_bnCand = 0.0f;               // 1.2.0: a bigger top bar waiting to hold for 10 s
 	ULONGLONG m_bnCandSince = 0;         // 1.2.0: since when (0 none)
+	// the signal's gamma from ClipGuard on (EBL+'s lift and level), and the tone-mapped picture's step to it
+	CComPtr<ID3D11PixelShader> m_pPSLutGamma;
+	CComPtr<ID3D11Buffer> m_pCBLutGamma;
+	float m_sigGamma = 2.2f;
+	bool m_lutStep = false, m_bCorrToSdr = false;
+	float m_cgSlotGam[49] = {};
+	Tex2D_t m_lgOut;              // a held frame corrected to the new LUT's
+	void LutGammaUpdate();
 	REFERENCE_TIME m_SkipGraceT = 0;     // played time since the start or seek, up to 10 s
 	UINT     m_ClipGuardDelayPos = 0;
-	long long m_cgSeq = 0, m_cgSlotSeq[25] = {}, m_laserShownSeq = -1;   // 1.8.0: frames counted into the look-ahead; each slot's number; the shown one's
+	long long m_cgSeq = 0, m_cgSlotSeq[49] = {}, m_laserShownSeq = -1;   // 1.8.0: frames counted into the look-ahead; each slot's number; the shown one's
 	UINT     m_ClipGuardDelayRing = 0;  // slots in use (look-ahead + 1), 0 = off
 	Tex2D_t  m_ClipGuardOut;        // copy of the picture as sent, measured for the readout
 	// 2.93.0: Depth (Detail / Edges / Depth), see Depth.h
@@ -975,7 +997,7 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; };   // 1.15.0: the TITAN's switches: appPath 0 none yet, 1 the laser app, 2 ADB (the app didn't answer), 3 ADB (no app); appMs10 the last one's time, 0.1 ms   // 1.14.0: capFiles 1 = capture works like files (capture sound on this PC)   // 1.12.0: dbleDark: DBLE only in dark scenes (0 = off, else dark below this level, 1-255)     // 1.11.0: DBLE off at cuts (dbleCut 1 = on), off dbleLead frames before the frame that needs the laser, back on dbleBack frames after it   // 1.9.0: laserLead / laserMin / laserOffVp in frames (negative = late); laserVp 1 = Video Processor too; laserShort = shortest black switched, ms   // 1.8.0: laser off on black: laserMode 1 = on, laserLead = on early by (ms), laserMin = off early by (ms)   // 1.5.0: caOn, ca: lens colour fringe, per zone (5 x 3) red x, y, blue x, y in 1/100 px at 4K   // 1.3.0: rifeUp 0 Lanczos, 1 RAVU-Zoom-AR; gamut mapping to the projector's measured primaries (gmSpace 0 BT.709, 1 BT.2020)   // 1.2.3: rife 0 off, 10-100 RIFE 48p strength
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; };
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -999,7 +1021,7 @@ private:
 	bool m_rifeHavePrev = false;        // the other one holds the frame before it
 	REFERENCE_TIME m_rifeLastT = INVALID_TIME;
 	bool m_rifeAim = false;             // the frame lock aims later (time for RIFE)
-	unsigned m_rifeMade = 0, m_rifeNot = 0;
+	unsigned m_rifeMade = 0, m_rifeNot = 0, m_rifeLeft = 0;   // m_rifeLeft: left out when a refresh was taken back
 	int m_flN = 0;                      // refreshes per frame (frame lock)
 	UINT m_rifeLat = 0;                 // the device's frame latency set with RIFE
 	UINT m_rifeLatBefore = 0;           // 1.2.4: the frame latency before RIFE, put back when it's turned off
@@ -1064,7 +1086,7 @@ private:
 	// measured as it enters the hold, with its own compute shader, buffers and readback slots (the black
 	// measure above is not touched). m_dbFlag: 0 DBLE on, 1 DBLE off (before the frame that needs the
 	// laser), 2 DBLE off and the model takes the laser as full; by frame count, like m_blk.
-	struct DbRes { long long key = LLONG_MIN; float p = 1.0f; };
+	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; };   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
 	DbRes m_dbRes[64];
 	long long m_dbFlagKey[64] = {};
 	BYTE m_dbFlag[64] = {};
@@ -1078,9 +1100,61 @@ private:
 	long long m_dbLastKey = LLONG_MIN, m_dbProc = LLONG_MIN;   // the newest frame measured; the newest one the early model has taken
 	float m_dbLastP = 1.0f, m_dbLaserBefore = 1.0f;   // the early model's laser before the frame it is given (for laser.log)
 	unsigned m_dbLost = 0;
-	void DbleMeasure(const Tex2D_t* in, long long key);
+	void DbleMeasure(const Tex2D_t* in, long long key, const CRect& rect);
 	void DbleCollect();
 	int  DbleFlag(long long key) const { return (key >= 0 && m_dbFlagKey[(size_t)(key & 63)] == key) ? (int)m_dbFlag[(size_t)(key & 63)] : 0; }
+	// EBL+ (Valerion): the program on the projector holds the laser from the player's start to its end; the level of every
+	// frame in the hold is worked out as it is measured (DbleCollect): the rule and speeds, down to Deepest dimming.
+	// m_dpF what each measured frame asks for (t light share, a the bright area that sets it, fresh the first frame of a
+	// film or after a seek); DpLevels gives each its level in turn (m_dpShareA, known when m_dpKey is the frame). m_dpL the level now
+	// = m_dpAim, what the shot needs, less m_dpLag, what the laser is still behind. noPic: brightest pixel at 2% or below;
+	// m_dpStartTo the last frame seen ahead when the shot's first frame got its level (its start, about a second)
+	static constexpr int kDpLead = 32;
+	static constexpr float kDpStep = 1.10f;
+	static constexpr float kDpDeepest = 1.0f / 12.0f;
+	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 12 ? d : 8); }   // Deepest dimming, for the frames measured from now on
+	struct DpFrame { long long key = LLONG_MIN; float t = 1.0f, a = 0.0f; bool fresh = false, noPic = false; };
+	DpFrame m_dpF[64];
+	long long m_dpKey[64] = {}, m_dpProc = LLONG_MIN, m_dpSeen = LLONG_MIN;
+	float m_dpL = 1.0f, m_dpAim = 1.0f, m_dpLag = 0.0f, m_dpLagRate = 0.0f, m_dpFallL0 = 0.125f, m_dpFallTgt = 0.125f;
+	bool m_dpRun = false, m_dpFall = false, m_dpLastNoPic = false;
+	long long m_dpStartTo = LLONG_MIN;
+	float m_dpShareA[64] = {}, m_dpAvgA[64] = {};
+	float m_dpLastAvg = 0.0f, m_dpLastT = 1.0f, m_dpLastA = 0.0f;
+	static float DpRiseTime(float A);
+	int DpNewShot(long long g);
+	void DpLevels();
+	bool m_dpOn = false, m_dpFresh = true;   // m_dpFresh: the next frame is the first of a run (start, seek)
+	int m_dpState = 0;
+	bool m_dpDim = false, m_dpPaused = false, m_dpFill = true;   // dimming allowed (no menu up, not starting); paused; the look-ahead filling
+	struct DpEase { bool dim = false, down = true; long long at = LLONG_MIN; float from = 1.0f; };
+	DpEase m_dpEase, m_dpEaseWas;
+	void DpEaseTo(bool dim, long long at, float from);
+	float m_dpShownShare = 1.0f, m_dpShownPk = 1.0f;
+	void DpViewState(bool bypass);
+	float DpShare(long long key) const;
+	// EBL+'s lift per area (ViewShared.dpLift 1); m_dl each measured frame's range (log2 light: lo its
+	// darkest real content, hi its average light) and what cuts are found by; m_dlMapKey the frames whose areas are in the ring
+	struct DlFrame { long long key = LLONG_MIN; float lo = 0.0f, hi = 1.0f, lv = 0.1f, hist[16] = {}, blk[576] = {}; int chg = -1; };
+	DlFrame m_dl[64];
+	long long m_dlMapKey[64] = {};
+	bool m_dlTried = false, m_dlOk = false, m_dlShown = false;
+	ULONGLONG m_dlLogT = 0;
+	CComPtr<ID3D11ComputeShader> m_pCSDl[5];
+	CComPtr<ID3D11Buffer> m_dlBuf[5], m_dlCB, m_dlCBT, m_dblCB;
+	CComPtr<ID3D11UnorderedAccessView> m_dlUav[5];
+	CComPtr<ID3D11ShaderResourceView> m_dlSrv[5];
+	bool DlWant() const { return m_dpOn && m_view.dpLift == 1; }
+	bool DlSetup();
+	void DlRelease();
+	void DlPass(int cs, ID3D11ShaderResourceView* in, int out, ID3D11Buffer* cb, UINT gx, UINT gy);
+	void DlStats(const Tex2D_t* in, long long key, const CRect& rect);
+	void DlHeld(const CRect& rect);
+	void DlNumbers(const UINT* h, long long key);
+	int  DlChange(long long g);
+	bool DlMap(long long s, float& lo, float& hi);
+	template <class I, class W> void DpBanner(I& items, W& wide) const;   // the banner's EBL+ lines
+	bool m_dbMeasure = false;   // the early measure runs (DBLE off at cuts, or EBL+)
 	bool DbleOffShown() const;
 	void LaserLogLine(const char* text);
 	const volatile ViewShared* m_pView = nullptr;

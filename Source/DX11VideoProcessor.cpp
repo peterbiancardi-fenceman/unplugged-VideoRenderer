@@ -845,6 +845,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_blkLastKey = LLONG_MIN;
 	// 1.11.0: the DBLE level measure's device objects (made again on the next frame)
 	m_pCSDbl.Release(); m_dblBuf.Release(); m_dblUav.Release(); m_dblSmp.Release();
+	m_dblCB.Release(); DlRelease();
 	// 2.182.0: RIFE's 8-bit output pass (its textures are made again on the next frame; a 10-bit output is left as it was)
 	if (m_rifeOut8) m_rifeFmt = DXGI_FORMAT_UNKNOWN;
 	m_pPSRifeOut8.Release(); m_rifeOut8CB.Release(); m_rifeMidSrv.Release(); m_rifeOut8 = false;
@@ -870,6 +871,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_pShaderLensLwDX.Release(); m_pShaderLensLwDY.Release();
 	m_SsimD.ReleaseDevice();
 	m_pPSGamut2020.Release();
+	m_pPSLutGamma.Release(); m_pCBLutGamma.Release(); m_lgOut.Release();
 	for (auto& t : m_ClipGuardDelay) t.Release();
 	m_ClipGuardDelayN = 0;
 	m_ClipGuardDelayRing = 0;
@@ -1052,6 +1054,9 @@ UINT CDX11VideoProcessor::GetPostScaleSteps()
 	if (m_bMLActive && m_pPSMLBars && m_bMLBarsEnabled && !m_bMLDebugCopy && !m_bMLTransition && !m_bHDRPassthroughRaw) {
 		nSteps++; // P0 bar repaint
 	}
+	if (m_lutStep) {
+		nSteps++;
+	}
 	// ClipGuard pass: counted whenever it is ready, so the ring is sized for it.
 	// When the fix is off it draws an exact copy.
 	if (m_ClipGuard.Ready()) {
@@ -1069,6 +1074,28 @@ UINT CDX11VideoProcessor::GetPostScaleSteps()
 	return nSteps;
 }
 
+// the gamma the picture's signal is shown with from ClipGuard on. With a calibration LUT: the gamma the LUT reads its
+// input with (the player sends it from the LUT's .txt). Without one: 2.2, as the final pass turns 2.2 into the projector's gamma.
+// The tone mapping (HDR10, Dolby Vision, HLG) always writes 2.2, so with a LUT made for another gamma its picture is converted
+// first (m_lutStep), before ClipGuard, so everything after works on the signal the LUT gets. SDR films are never converted.
+// Called once per frame, before Process: the number of steps must not change inside it.
+void CDX11VideoProcessor::LutGammaUpdate()
+{
+	const bool known = m_bCubeLutEnabled && m_view.magic == 0x56574543 && m_view.gmGamma > 1.5f && m_view.gmGamma < 3.0f;
+	const float g = !m_bCubeLutEnabled ? 2.2f : known ? m_view.gmGamma : m_ClipGuard.OutGamma() == 0 ? 2.2f : 2.4f;
+	const bool step = known && std::fabs(g - 2.2f) > 0.005f && m_pPSLutGamma && m_pCBLutGamma && m_pPSCorrection && m_bCorrToSdr
+		&& m_currentSwapChainColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && !m_bHDRPassthroughRaw;
+	if (g == m_sigGamma && step == m_lutStep) return;
+	m_sigGamma = g;
+	if (step != m_lutStep) {
+		m_lutStep = step;
+		UpdatePostScaleTexures();
+	}
+	// the frames already held were prepared for the one before: each is corrected as it is shown (m_cgSlotGam)
+	char t[160];
+	sprintf_s(t, "signal gamma %.2f (%s), tone-mapped picture converted from 2.2: %s", g, known ? "the LUT's" : m_bCubeLutEnabled ? "LUT without a gamma: the setting" : "no LUT", step ? "yes" : "no");
+	LaserLogLine(t);
+}
 // 2.43.2: the picture is still BT.709 at the end of the chain and Output gamut
 // is BT.2020 (SDR output; HDR sources are BT.2020 already and are never
 // converted, nor is anything when Output gamut is BT.709).
@@ -1500,6 +1527,7 @@ void CDX11VideoProcessor::UpdateCorrectionShader()
 	m_pPSCorrection.Release();
 	if (resId) {
 		EXECUTE_ASSERT(S_OK == CreatePShaderFromResource(&m_pPSCorrection, resId));
+		m_bCorrToSdr = resId == IDF_PS_11_CONVERT_PQ_TO_SDR || resId == IDF_PS_11_FIXCONVERT_PQ_TO_SDR || resId == IDF_PS_11_FIXCONVERT_HLG_TO_SDR;
 		DLogIf(m_pPSCorrection, L"CDX11VideoProcessor::UpdateCorrectionShader() m_pPSCorrection('{}') created", m_strCorrection);
 		SetShaderLuminanceParams();
 	} else {
@@ -5468,6 +5496,30 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
 		if (pBlob) pBlob->Release();
 		DLogIf(!m_pPSGamut2020, L"Gamut BT.709 -> BT.2020 shader failed");
 	}
+	// a tone-mapped picture (gamma 2.2) to the calibration LUT's gamma: the same light. Rounded with a fixed half-step
+	// pattern, as the working textures have 10 bits; black and white stay exact.
+	{
+		static const char kLutGamma[] =
+			"Texture2D tex : register(t0);\n"
+			"SamplerState samp : register(s0);\n"
+			"cbuffer C : register(b0) { float e; float q; float2 pad; };\n"
+			"struct PS_INPUT { float4 Pos : SV_POSITION; float2 Tex : TEXCOORD; };\n"
+			"float4 main(PS_INPUT input) : SV_Target\n"
+			"{\n"
+			"	const float4 p = tex.Sample(samp, input.Tex);\n"
+			"	const float n = frac(52.9829189 * frac(dot(floor(input.Pos.xy), float2(0.06711056, 0.00583715)))) - 0.5;\n"
+			"	return float4(saturate(pow(saturate(p.rgb), e) + n * 0.98 * q), p.a);\n"
+			"}\n";
+		m_pPSLutGamma.Release(); m_pCBLutGamma.Release();
+		ID3DBlob* pBlob = nullptr;
+		if (SUCCEEDED(CompileShader(std::string(kLutGamma), nullptr, "ps_4_0", &pBlob)) && pBlob) {
+			m_pDevice->CreatePixelShader(pBlob->GetBufferPointer(), pBlob->GetBufferSize(), nullptr, &m_pPSLutGamma);
+		}
+		if (pBlob) pBlob->Release();
+		const D3D11_BUFFER_DESC bd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		m_pDevice->CreateBuffer(&bd, nullptr, &m_pCBLutGamma);
+		DLogIf(!m_pPSLutGamma, L"LUT gamma shader failed");
+	}
 
 	if (m_pFilter->m_inputMT.IsValid()) {
 		if (!InitMediaType(&m_pFilter->m_inputMT)) {
@@ -7060,6 +7112,102 @@ void CDX11VideoProcessor::FrameLockStop()
 	m_flOffValid = false;
 }
 
+// the refresh after the steady rhythm's (tgt): ev 1 = a refresh later (can't make it), 2 = one earlier (behind more than most).
+static LONGLONG FlStep(LONGLONG tgt, LONGLONG T, LONGLONG P, LONGLONG most, LONGLONG kMin, int& ev)
+{
+	ev = 0;
+	if (tgt < kMin) { ev = 1; return kMin; }
+	if (tgt - T > most && tgt - P >= kMin) { ev = 2; return tgt - P; }
+	return tgt;
+}
+// How far behind its time a frame may be shown before the rhythm is taken one refresh earlier. A film with RIFE: 3.25 refreshes, so it comes before the renderer drops a whole film frame, at about 3.6 (a 24.000 film at 47.952 Hz lost one every
+// 41 s). Capture with RIFE: 4.5 as before; without RIFE: 2.5 as before.
+static LONGLONG FlMost(LONGLONG P, bool rife, bool capture) { return rife ? (capture ? P * 9 / 2 : P * 13 / 4) : P * 5 / 2; }
+
+// the refresh the frame being drawn will be aimed at (QPC), worked out before its wait by FrameLockWait's own rules;
+// 0 = not known (no frame lock, no refresh timing yet). For EBL+'s levels, which are sent up to 22 frames ahead.
+LONGLONG CDX11VideoProcessor::FrameLockAim(REFERENCE_TIME frameStartTime)
+{
+	const bool rifeOn = m_view.magic == 0x56574543 && m_view.rife >= 1;
+	if (!FrameLockOn() || (LatencyLive() && !rifeOn) || m_bDoubleFrames || frameStartTime == INVALID_TIME
+		|| m_pFilter->m_filterState != State_Running || m_rtAvgTimePerFrame <= 0 || !m_flRun) return 0;
+	LARGE_INTEGER fq, now; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&now);
+	const LONGLONG f = fq.QuadPart, P = m_flPeriod, V = m_flVb;
+	if (P <= 0 || V <= 0 || now.QuadPart - V > 4 * P) return 0;
+	CRefTime st;
+	if (FAILED(m_pFilter->StreamTime(st))) return 0;
+	const LONGLONG durQ = (LONGLONG)((double)m_rtAvgTimePerFrame * (double)f / 10000000.0);
+	const LONGLONG N = (durQ + P / 2) / P;
+	if (N < 1 || N > 4) return 0;
+	const double offRaw = (double)now.QuadPart - (double)(REFERENCE_TIME)st * (double)f / 10000000.0;
+	const bool steady = m_flUsed && m_flTarget != 0 && m_flOffValid && std::abs(offRaw - m_flOff) <= (double)f * 0.05;
+	const LONGLONG T = (LONGLONG)((double)frameStartTime * (double)f / 10000000.0 + (steady ? m_flOff : offRaw));
+	auto snap = [&](LONGLONG x) -> LONGLONG { return V + (LONGLONG)(std::floor((double)(x - V) / (double)P + 0.5) * (double)P); };
+	const LONGLONG kMin = V + ((now.QuadPart + f * 3 / 2000 - V + P - 1) / P) * P;
+	const LONGLONG extra = RifeWanted() ? 2 * P : 0;
+	if (!steady || T - m_flTarget > 8 * P || m_flTarget - T > 8 * P) return std::max(snap(T + P + extra), kMin);
+	int ev = 0;
+	return FlStep(snap(m_flTarget + N * P), T, P, FlMost(P, extra > 0, LatencyLive()), kMin, ev);
+}
+
+// every 10 s with EBL+ on, into laser.log: how long the frames waited from drawn to their refresh, how often the refresh
+// worked out beforehand was another one, and (where Windows tells) how far from it they really came up. aim: the refresh the
+// film's own frame was aimed at (one later when RIFE showed a picture in between first).
+void CDX11VideoProcessor::FrameTimingLog(LONGLONG aim, bool mid)
+{
+	LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+	const double toMs = 1000.0 / (double)fq.QuadPart;
+	const LONGLONG P = m_flPeriod;
+	if (m_ftDrawn && m_flTarget) {
+		const double w = (double)(m_flTarget - m_ftDrawn) * toMs;
+		m_ftN++; m_ftSum += w; m_ftLo = std::min(m_ftLo, w); m_ftHi = std::max(m_ftHi, w);
+		if (mid) m_ftMid++;
+		if (m_ftAim && std::abs(m_ftAim - m_flTarget) > P / 2) m_ftMiss++;
+	}
+	UINT id = 0;
+	if (SUCCEEDED(m_pDXGISwapChain1->GetLastPresentCount(&id))) { m_ftId[id & 31] = id; m_ftTgt[id & 31] = aim; }
+	DXGI_FRAME_STATISTICS fs = {};
+	if (SUCCEEDED(m_pDXGISwapChain1->GetFrameStatistics(&fs)) && fs.SyncQPCTime.QuadPart > 0 && fs.PresentCount != m_ftSeen) {
+		m_ftSeen = fs.PresentCount;
+		const size_t i = fs.PresentCount & 31;
+		if (m_ftId[i] == fs.PresentCount && m_ftTgt[i]) {
+			const LONGLONG up = fs.SyncQPCTime.QuadPart - (LONGLONG)(fs.SyncRefreshCount - fs.PresentRefreshCount) * P;
+			const double d = (double)(up - m_ftTgt[i]) * toMs;
+			m_ftUpN++; m_ftUpSum += d; m_ftUpLo = std::min(m_ftUpLo, d); m_ftUpHi = std::max(m_ftUpHi, d);
+		}
+	}
+	const ULONGLONG now = GetTickCount64();
+	if (m_ftTick == 0) m_ftTick = now;
+	if (now - m_ftTick < 10000) return;
+	if (m_ftN > 0) {
+		char up[120];
+		if (m_ftUpN > 0) sprintf_s(up, "really up %+.1f ms from it (%+.1f to %+.1f, %u frames)", m_ftUpSum / m_ftUpN, m_ftUpLo, m_ftUpHi, m_ftUpN);
+		else sprintf_s(up, "when they really came up isn't known");
+		char t[360];
+		sprintf_s(t, "EBL+ timing: %u frames, drawn to their refresh %.1f ms on average (%.1f to %.1f), another refresh than worked out %u times, RIFE's picture first on %u, %s",
+			m_ftN, m_ftSum / m_ftN, m_ftLo, m_ftHi, m_ftMiss, m_ftMid, up);
+		LaserLogLine(t);
+	}
+	m_ftTick = now; m_ftN = m_ftMiss = m_ftMid = m_ftUpN = 0; m_ftSum = m_ftUpSum = 0.0; m_ftLo = m_ftUpLo = 1e9; m_ftHi = m_ftUpHi = -1e9;
+}
+// the renderer dropped a film frame because it came too late (CMpcVideoRenderer::Receive): one line in
+// laser.log with its place in the film, how late it was and what ran. Only written down: which frames are dropped isn't changed here.
+void CDX11VideoProcessor::OnFrameSkipped(REFERENCE_TIME film, double lateMs)
+{
+	if (m_skRun++ > 0) return;
+	const long long ms = film > 0 ? film / 10000 : 0;
+	LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+	const LONGLONG P = m_flPeriod;
+	const double hz = P > 0 ? (double)fq.QuadPart / (double)P : 0.0, fps = m_rtAvgTimePerFrame > 0 ? 10000000.0 / (double)m_rtAvgTimePerFrame : 0.0;
+	static const char* kRife[] = { "RIFE off", "RIFE made a picture", "RIFE's picture left out", "RIFE made none" };
+	char dp[120] = "EBL+ doesn't hold", t[520];
+	if (m_dpOn) sprintf_s(dp, "EBL+ laser %.1f%% -> %.1f%%, lift%s %.2fx", m_skShare0 * 100.0f, m_skShare1 * 100.0f, m_dlShown ? " per area" : "", std::pow(std::max(m_skShare1, 0.01f), -1.0f / m_sigGamma));
+	_snprintf_s(t, _TRUNCATE, "FRAME SKIPPED: film %lld:%02lld:%02lld.%03lld, %.1f ms late, missing on screen %.1f s from now%s; the frame before it took %.1f ms: drawing %.1f, waiting %.1f, showing %.1f; %s; %s; GPU %d%%, render %.1f ms; film %.3f fps at %.3f Hz, %u holds, %u shifts",
+		ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, lateMs, m_holdMs / 1000.0, m_SkipGraceT < 100000000 ? " (first 10 s, not in F6)" : "",
+		m_skDraw + m_skWait + m_skShow, m_skDraw, m_skWait, m_skShow, kRife[std::clamp(m_skRife, 0, 3)], dp, m_loadGpu, m_loadMs, fps, hz, m_flHolds, m_flShifts);
+	LaserLogLine(t);
+}
+
 // Called after drawing, just before Present. True when the frame was timed here (the old
 // SyncFrameToStreamTime is skipped then).
 bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field)
@@ -7114,12 +7262,9 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 		tgt = std::max(snap(T + P + extra), kMin);   // (re)start: the refresh one after the frame's time (2.141.1: three with RIFE)
 		m_flEvent = 3;
 	} else {
-		tgt = snap(m_flTarget + N * P);   // the steady rhythm
-		if (tgt < kMin) {
-			tgt = kMin; m_flHolds++; m_flEvent = 1;    // can't make it: one frame stays up a refresh longer
-		} else if (tgt - T > P * 5 / 2 + extra && tgt - P >= kMin) {
-			tgt -= P; m_flShifts++; m_flEvent = 2;     // drifted far behind: one frame a refresh shorter
-		}
+		tgt = FlStep(snap(m_flTarget + N * P), T, P, FlMost(P, extra > 0, LatencyLive()), kMin, m_flEvent);
+		if (m_flEvent == 1) m_flHolds++;         // can't make it: one frame stays up a refresh longer
+		else if (m_flEvent == 2) m_flShifts++;   // drifted far behind: one frame a refresh shorter
 	}
 	m_flTarget = tgt;
 	m_flUsed = true;
@@ -7139,7 +7284,7 @@ bool CDX11VideoProcessor::FrameLockWait(REFERENCE_TIME frameStartTime, int field
 		m_ClipGuard.SetFrameLockLine(std::format(L"on{}, refresh {:.3f} ms, {} refreshes per frame, frames={} holds={} shifts={}{}",
 			LatencyLive() ? L" (capture)" : L"", (double)P * 1000.0 / (double)f, N, m_flFrames, m_flHolds, m_flShifts,
 			(m_view.magic == 0x56574543 && m_view.rife >= 1)
-				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} cuts={} quick={} near={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rife.Cuts(), m_rife.Quick(), m_rife.Near(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height(),
+				? (m_rife.Ready() ? std::format(L", RIFE {}% made={} notshown={} left={} cuts={} quick={} near={} still={:.1f}% gpu={:.1f}ms after={:.1f}ms up={} engine={}x{}{}", std::min(m_view.rife, 100), m_rifeMade, m_rifeNot, m_rifeLeft, m_rife.Cuts(), m_rife.Quick(), m_rife.Near(), m_rife.StillPct(), m_rife.LastMs(), m_rife.PostMs(), m_rife.UpName(), m_rife.Width(), m_rife.Height(),
 					(m_view.rifeMove >= 1 && !LatencyLive()) ? std::format(L" moving={} ({}) on={} off={} switches={} avgMovingShare={:.1f}%", m_view.rifeMove == 1 ? L"4px (High)" : (m_view.rifeMove == 2 ? L"10px (Medium)" : L"20px (Low)"), m_mvOk ? L"measured" : L"not measured", m_rifeGateOn, m_rifeGateOff, m_rifeGateSwitch, m_mvShareN ? m_mvShareSum / m_mvShareN : -1.0) : std::wstring()) : std::wstring(L", RIFE not ready"))
 				: std::wstring()));
 	}
@@ -8029,6 +8174,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 
 	ReadView();          // 2.105.0
+	LutGammaUpdate();
 	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && (m_view.dbleCut == 1 || m_view.dbleCut == 2) && !CapOld(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
 	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !CapOld(), m_view.dbleDark % 1000);   // 1.12.0: DBLE only in dark scenes (files only)
 	m_ClipGuard.SetEbl(m_view.magic == 0x56574543 && (m_view.dbleCut == 2 || m_view.dbleDark >= 1000));   // 1.15.0: the Valerion's EBL (dbleCut 2, dbleDark 1000 + level)
@@ -8135,13 +8281,19 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	}
 
 	// 1.2.1: frame lock (file playback), else the old timing
+	const uint64_t tickW = GetPreciseTick();
 	const bool locked = FrameLockWait(frameStartTime, field);
+	const uint64_t tickP = GetPreciseTick();
 	if (!locked && m_bAdjustPresentTime) {
 		SyncFrameToStreamTime(frameStartTime);
 	}
 
 	g_bPresent = true;
-	if (rifeMid && locked && m_flN == 2) {
+	// a refresh taken back while the frame before still has its second one to come: this frame's made picture is left out and the
+	// frame itself shown there. Before, both queued up behind it and everything after came a refresh late (not for capture: as before).
+	const bool noRoom = rifeMid && locked && m_flEvent == 2 && m_flTwo && !LatencyLive();
+	const bool showMid = rifeMid && locked && m_flN == 2 && !noRoom;
+	if (showMid) {
 		if (m_rifeOut8) RifeOut8Draw(pBackBuffer);   // 2.182.0: 8-bit output: dithered across
 		else m_pDeviceContext->CopyResource(pBackBuffer, m_rifeMid);
 		hr = m_pDXGISwapChain1->Present(1, 0);   // the picture in between: this refresh
@@ -8152,13 +8304,29 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 		m_rifeMade++;
 	} else {
-		if (rifeMid) m_rifeNot++;
+		if (noRoom) m_rifeLeft++;
+		else if (rifeMid) m_rifeNot++;
 		hr = m_pDXGISwapChain1->Present(1, 0);
 	}
 	g_bPresent = false;
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+	if (m_flUsed && field == 1 && m_flTarget && m_dpOn && locked) FrameTimingLog(m_flTarget + (showMid || noRoom ? (LONGLONG)m_flPeriod : 0), showMid);
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
+	if (field == 1 && m_skRun) {
+		if (m_skRun > 1) { char t[100]; sprintf_s(t, "FRAME SKIPPED: and the %u right after it", m_skRun - 1); LaserLogLine(t); }
+		m_skRun = 0;
+	}
+	if (field == 1) {
+		const double k = 1000.0 / (double)GetPreciseTicksPerSecondI();
+		const uint64_t end = GetPreciseTick();
+		m_flTwo = showMid;
+		m_skDraw = (double)(m_RenderStats.copyticks + (tickW - tick1)) * k;
+		m_skWait = (double)(tickP - tickW) * k;
+		m_skShow = (double)(end - tickP) * k;
+		m_skRife = !m_rifeAim ? 0 : showMid ? 1 : noRoom ? 2 : 3;
+		m_skShare0 = m_skShare1; m_skShare1 = m_dpOn ? m_dpShownShare : 1.0f;
+	}
 
 	if (hr == DXGI_ERROR_INVALID_CALL && m_pFilter->m_bIsD3DFullscreen) {
 		InitSwapChain(false);
@@ -9501,6 +9669,7 @@ static const char kDblHist[] = R"(
 Texture2D<float4> src : register(t0);
 SamplerState smp : register(s0);
 RWByteAddressBuffer o : register(u0);
+cbuffer cb : register(b0) { float4 Act; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -9515,6 +9684,28 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint was;
 	o.InterlockedAdd(b * 4, 1u, was);
 	if (m >= 250.0 / 255.0 && (c.r - c.b) <= 0.1 * c.r) o.InterlockedAdd(1024, 1u, was);
+	// EBL+'s lift per area: the luma's histogram in [258..513] (its darkest and brightest content), 32 x 18 block
+	// sums in [514..1089] and counts in [1090..1665] (for cuts)
+	if (uv.x >= Act.x && uv.x < Act.z && uv.y >= Act.y && uv.y < Act.w) {
+		const uint L = min((uint)(dot(c, float3(0.2126, 0.7152, 0.0722)) * 255.0 + 0.5), 255u);
+		const uint2 bl = min((uint2)((uv - Act.xy) / (Act.zw - Act.xy) * float2(32.0, 18.0)), uint2(31, 17));
+		o.InterlockedAdd((258 + L) * 4, 1u, was);
+		o.InterlockedAdd((514 + bl.y * 32 + bl.x) * 4, L, was);
+		o.InterlockedAdd((1090 + bl.y * 32 + bl.x) * 4, 1u, was);
+	}
+	// EBL+'s roll-off: the frame's true brightest pixel (every source pixel of this
+	// patch, its brightest colour) in [257], not the patch average (a thin light is averaged down and clipped above it)
+	uint W, H;
+	src.GetDimensions(W, H);
+	const uint x0 = id.x * W / 960u, y0 = id.y * H / 540u;
+	const uint x1 = max((id.x + 1u) * W / 960u, x0 + 1u), y1 = max((id.y + 1u) * H / 540u, y0 + 1u);
+	float mx = 0.0;
+	for (uint y = y0; y < y1 && y < H; y++)
+		for (uint x = x0; x < x1 && x < W; x++) {
+			const float3 t = saturate(src.Load(int3(x, y, 0)).rgb);
+			mx = max(mx, max(t.r, max(t.g, t.b)));
+		}
+	o.InterlockedMax(1028, asuint(mx), was);
 }
 )";
 
@@ -9542,10 +9733,39 @@ void CDX11VideoProcessor::DbleCollect()
 		for (; b > 0; b--) { acc += h[b]; if (acc >= 259) break; }
 		float p = (float)b / 255.0f;
 		if (h[256] >= 104) p = std::max(p, 0.94f);
-		m_pDeviceContext->Unmap(m_dblStage[i], 0);
+		// EBL+: the same rule, down to its own floor (Deepest dimming)
+		float d2T = DpFloor(), d2A = 0.0f;
+		{
+			const float F = DpFloor(), G = m_sigGamma;
+			UINT cum = 0;
+			for (int bb = 255; bb >= 0; bb--) {
+				cum += h[bb];
+				const float lin = std::pow((float)bb / 255.0f, G);
+				if (lin <= F) break;
+				const float A = (float)cum / 518400.0f;
+				float s;
+				if (A < 0.0005f) s = 0.0f;
+				else if (A < 0.001f) s = 0.775f * std::log(A / 0.0005f) / std::log(2.0f);
+				else if (A < 0.01f) s = 0.775f + 0.225f * std::log10(A / 0.001f);
+				else s = 1.0f;
+				const float cc = F + (lin - F) * s;
+				if (cc > d2T) { d2T = cc; d2A = A; }
+			}
+			// halfway between that and the light the brightest 0.05% needs (b, above)
+			d2T = 0.5f * (d2T + std::max(F, std::pow((float)b / 255.0f, G)));
+		}
+		float pkTrue = 0.0f;
+		memcpy(&pkTrue, &h[257], sizeof(float));
+		pkTrue = std::clamp(pkTrue, 0.0f, 1.0f);
+		double sumL = 0.0; UINT nL = 0;
+		for (int bb = 0; bb < 256; bb++) { sumL += (double)h[bb] * bb; nL += h[bb]; }
+		const float avg = nL ? (float)(sumL / nL / 255.0) : 0.0f;
+		if (m_dpOn) DlNumbers(h + 258, m_dblStageKey[i]);
 		DbRes& r = m_dbRes[(size_t)(m_dblStageKey[i] & 63)];
+		m_pDeviceContext->Unmap(m_dblStage[i], 0);
 		r.key = m_dblStageKey[i];
 		r.p = p;
+		r.avg = avg; r.d2T = d2T; r.d2A = d2A; r.pk = pkTrue;
 		m_dblStageKey[i] = LLONG_MIN;
 	}
 	if (m_dbProc == LLONG_MIN || m_dbLastKey == LLONG_MIN) return;
@@ -9553,14 +9773,29 @@ void CDX11VideoProcessor::DbleCollect()
 		const long long k = m_dbProc + 1;
 		if (k > m_dbLastKey) break;
 		const DbRes& r = m_dbRes[(size_t)(k & 63)];
-		float p;
-		if (r.key == k) p = r.p;
-		else if (m_dbLastKey - k > 6) { p = m_dbLastP; m_dbLost++; }   // never came back: as the frame before it
+		float p, avg, d2T, d2A;
+		const bool noPic = r.key == k ? r.pk <= 0.02f : m_dpLastNoPic;
+		if (r.key == k) { p = r.p; avg = r.avg; d2T = r.d2T; d2A = r.d2A; }
+		else if (m_dbLastKey - k > 6) { p = m_dbLastP; avg = m_dpLastAvg; d2T = m_dpLastT; d2A = m_dpLastA; m_dbLost++; }   // never came back: as the frame before it
 		else break;
 		bool trig = false;
-		const int f = m_ClipGuard.EarlyStep(p, trig);
+		const int f = m_dbEarly && !m_dpOn ? m_ClipGuard.EarlyStep(p, trig) : 0;   // not while EBL+ holds the laser (its own rule below)
 		m_dbFlagKey[(size_t)(k & 63)] = k;
 		m_dbFlag[(size_t)(k & 63)] = (BYTE)f;
+		{	// EBL+ holds the laser all the time: every frame's light share, by its rule and
+			// speeds, down to DpFloor, on every scene; EBL off at cuts and EBL only in dark scenes
+			// don't apply, nothing forces the laser to full (a forced full laser overshot: 12.5 to 100% for a frame needing 24%).
+			// here only what the frame asks for; its level is worked out once the frames after it are in (DpLevels)
+			const size_t ki = (size_t)(k & 63);
+			const bool blkF = p * 255.0f <= 5.0f;
+			m_dpAvgA[ki] = avg;
+			m_dpF[ki].key = k;
+			m_dpF[ki].t = blkF ? DpFloor() : std::clamp(d2T, DpFloor(), 1.0f);
+			m_dpF[ki].a = d2A;
+			m_dpF[ki].noPic = noPic;
+			m_dpLastNoPic = noPic;
+			m_dpLastAvg = avg; m_dpLastT = d2T; m_dpLastA = d2A;
+		}
 		if (trig) {
 			// DBLE goes off already on the frames before this one (those not yet shown)
 			const int lead = std::clamp((int)m_view.dbleLead, 0, 22);
@@ -9577,9 +9812,472 @@ void CDX11VideoProcessor::DbleCollect()
 		m_dbProc = k;
 		m_dbLastP = p;
 	}
+	DpLevels();
 }
 
-void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
+// EBL+: the timing, down to DpFloor: up at once for a bright area of half the screen or more, about 0.6 s at
+// 10%, about 2.5 s at 1% or less (blended on the area's log); down a steady fall reaching the new level about 2.5 s later.
+// Black frames (laser off on black's) aim for the floor.
+float CDX11VideoProcessor::DpRiseTime(float A)
+{
+	if (A >= 0.5f) return 0.0f;
+	if (A >= 0.1f) return 0.6f * (1.0f - std::log(A / 0.1f) / std::log(5.0f));
+	if (A >= 0.01f) return 2.5f + (0.6f - 2.5f) * std::log10(A / 0.01f);
+	return 2.5f;
+}
+
+int CDX11VideoProcessor::DpNewShot(long long g)   // 1 = frame g starts a shot, 0 = it doesn't, -1 = not known yet
+{
+	const DpFrame& f = m_dpF[(size_t)(g & 63)];
+	const DpFrame& b = m_dpF[(size_t)((g - 1) & 63)];
+	if (f.fresh || (b.key == g - 1 && b.noPic && !f.noPic)) return 1;
+	const int c = DlChange(g);
+	return c == 1 ? 1 : c < 0 ? -1 : 0;
+}
+
+// the level changes by at most kDpStep (10%) from one frame to the next, up or down, everywhere; a bigger change is
+// spread over as many frames as it needs (12.5 to 100%: 22), and the lift follows each frame's own share. Inside a shot a rise ends on
+// the frame that needs it: it starts up to kDpLead frames before (a small light's as long before as its own rise takes, a large bright
+// area's only as long before as kDpStep needs). It never starts before a new shot (a cut, the first picture after black or after a
+// skip): the shot before is left alone, and the laser climbs after it to the most the shot asks for in the frames seen ahead, and in
+// those doesn't go under what is still to come. Down is always slow, at cuts too. m_dpAim: the level wanted, m_dpL the level
+// given; m_dpLag: how far behind what came without being seen ahead (a short hold, a lost frame), made up at the speeds above. A
+// frame's level is worked out when the frames it looks at are in (with the 3 more that tell a cut), at the latest 12 frames before it shows.
+void CDX11VideoProcessor::DpLevels()
+{
+	const float dt = m_rtAvgTimePerFrame > 0 ? (float)((double)m_rtAvgTimePerFrame / 10000000.0) : (1.0f / 23.976f);
+	const long long next = m_cgSeq + 1 - (long long)m_ClipGuard.HoldFrames();   // the frame about to be shown
+	for (;;) {
+		const long long k = m_dpProc + 1;
+		if (k > m_dbProc || (k + kDpLead + 3 > m_dbProc && k > next + 12)) break;
+		const DpFrame& q = m_dpF[(size_t)(k & 63)];
+		const float was = m_dpL;
+		if (!m_dpOn) { m_dpRun = false; m_dpL = 1.0f; }
+		else {
+			const bool first = !m_dpRun;   // down from the full laser before it
+			m_dpRun = true;
+			if (first || DpNewShot(k) == 1) {
+				float need = q.t;
+				m_dpStartTo = k;
+				for (int j = 1; j <= kDpLead; j++) {
+					const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
+					if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break;
+					need = std::max(need, f.t);
+					m_dpStartTo = k + j;
+				}
+				if (first || need > was) m_dpFall = false;
+				m_dpAim = first ? need : std::max(was, need);
+				m_dpLag = 0.0f; m_dpLagRate = 0.0f;
+			}
+			float low = q.t;   // what it may come down to now: at a shot's start not under what the rest of that start asks for
+			const float dur = DpRiseTime(q.a);
+			const bool seen = k <= m_dpSeen && dur >= dt;
+			if (!seen && q.t > m_dpAim) {   // first what wasn't seen coming, or a large bright area
+				m_dpLag += q.t - m_dpAim;
+				m_dpAim = q.t;
+				m_dpFall = false;
+				if (dur <= dt) m_dpLag = 0.0f; else m_dpLagRate = std::max(m_dpLagRate, m_dpLag / dur);
+			}
+			float up = std::max(0.0f, q.t - m_dpAim), hi = q.t, g = 1.0f, least = q.t;
+			for (int j = 1; j <= kDpLead; j++) {
+				const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
+				if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break;   // a new shot, or not known yet
+				m_dpSeen = k + j;
+				if (k + j <= m_dpStartTo) low = std::max(low, f.t);
+				g *= kDpStep;
+				least = std::max(least, f.t / g);   // the least it must have now to be there in j frames at kDpStep a frame
+				if (DpRiseTime(f.a) < (float)j * dt) continue;
+				hi = std::max(hi, f.t);
+				up = std::max(up, (f.t - m_dpAim) / (float)(j + 1));
+			}
+			hi = std::max(hi, least);
+			up = std::max(up, least - m_dpAim);
+			if (up > 0.0f) { m_dpAim += up; m_dpFall = false; }
+			if (m_dpLag > 0.0f && m_dpAim > hi) {   // less is asked for than the laser is still rising to
+				const float x = std::min(m_dpLag, m_dpAim - hi);
+				m_dpAim -= x; m_dpLag -= x;
+			}
+			const float most = std::max({ was, hi, low });
+			if (m_dpLag <= 0.0f && m_dpAim > most) { m_dpAim = most; m_dpFall = false; }   // still climbing to what is no longer asked for
+			if (up <= 0.0f && m_dpLag <= 0.0f && m_dpAim > low + 0.0005f) {
+				if (!m_dpFall || std::fabs(low - m_dpFallTgt) > 0.005f) { m_dpFall = true; m_dpFallL0 = m_dpAim; m_dpFallTgt = low; }
+				m_dpAim = std::max({ low, least, m_dpAim - (m_dpFallL0 - low) * dt / 2.5f });
+			}
+			m_dpLag = std::max(0.0f, m_dpLag - m_dpLagRate * dt);
+			if (m_dpLag <= 0.0f) m_dpLagRate = 0.0f;
+			m_dpL = std::clamp(std::clamp(m_dpAim - m_dpLag, was / kDpStep, was * kDpStep), kDpDeepest, 1.0f);
+		}
+		m_dpShareA[(size_t)(k & 63)] = m_dpL;
+		m_dpKey[(size_t)(k & 63)] = k;
+		m_dpProc = k;
+	}
+}
+
+// the light share the laser gets for a frame, and its lift: the rule's, or full while a menu is up, the program is
+// still starting, or the frame isn't measured (the look-ahead filling). going from one to the other takes at most kDpStep
+// a frame too (DpEase), but not while paused: no frames pass then, so at once.
+float CDX11VideoProcessor::DpShare(long long key) const
+{
+	if (!m_dpOn || !m_dbMeasure || key < 0 || m_dpKey[(size_t)(key & 63)] != key) return 1.0f;
+	const DpEase& e = key >= m_dpEase.at ? m_dpEase : m_dpEaseWas;
+	const float a = m_dpShareA[(size_t)(key & 63)];
+	float s = e.dim ? a : 1.0f;
+	if (!m_dpPaused && e.at != LLONG_MIN && key - e.at < 40) {
+		const float g = std::pow(kDpStep, (float)std::max(0LL, key - e.at + 1));
+		s = e.dim && e.down ? std::max(a, e.from / g) : std::min(s, e.from * g);
+	}
+	return std::clamp(s, kDpDeepest, 1.0f);
+}
+
+// from frame at on, dimmed or full, starting from the level from
+void CDX11VideoProcessor::DpEaseTo(bool dim, long long at, float from)
+{
+	m_dpEaseWas = m_dpEase;
+	m_dpEase.dim = dim; m_dpEase.at = at; m_dpEase.from = from;
+	m_dpEase.down = at == LLONG_MIN || m_dpKey[(size_t)(at & 63)] != at || from >= m_dpShareA[(size_t)(at & 63)];
+	if (at == LLONG_MIN) m_dpEaseWas = m_dpEase;
+}
+
+// ViewShared.dpOn: bits 0-3: 0 EBL+ doesn't hold (stock DBLE), 1 it holds, 2 it holds and a menu is up, 3 it is starting;
+// bit 4: the film is paused. Dimming goes on and off from 4 frames ahead (the player sends each frame's level ahead), paused at once.
+void CDX11VideoProcessor::DpViewState(bool bypass)
+{
+	const int st = m_view.magic == 0x56574543 ? (m_view.dpOn & 15) : 0;
+	const bool on = st >= 1 && !bypass && m_view.dpProj == 1, dim = st == 1;
+	const bool paused = m_view.magic == 0x56574543 && (m_view.dpOn & 16) != 0;
+	if (on != m_dpOn) {
+		m_dpOn = on;
+		m_ClipGuard.EarlyReset();
+		LaserLogLine(on ? "EBL+: on" : "EBL+: off");
+	}
+	m_dpState = st;
+	if (paused != m_dpPaused) {
+		if (!paused && m_laserShownSeq >= 0) {
+			const float from = DpShare(m_laserShownSeq);
+			DpEaseTo(m_dpDim, LLONG_MIN, from);
+			DpEaseTo(m_dpDim, m_laserShownSeq + 1, from);
+		}
+		m_dpPaused = paused;
+	}
+	if (dim != m_dpDim) {
+		m_dpDim = dim;
+		const bool again = m_dpEase.at != LLONG_MIN && m_dpEase.at > m_laserShownSeq;
+		const long long at = paused || m_laserShownSeq < 0 ? LLONG_MIN : again ? m_dpEase.at : m_laserShownSeq + 4;
+		const DpEase before = m_dpEaseWas;
+		DpEaseTo(dim, at, at == LLONG_MIN ? 1.0f : DpShare(at - 1));
+		if (again && at != LLONG_MIN) m_dpEaseWas = before;
+		char t[160];
+		sprintf_s(t, "EBL+: dimming %s from frame %lld (%s)", dim ? "on" : "off", at == LLONG_MIN ? m_laserShownSeq : at, st == 1 ? "playing" : st == 2 ? "a menu is up" : st == 3 ? "starting" : "EBL+ doesn't hold");
+		LaserLogLine(t);
+	}
+}
+
+// The banner's EBL+ lines (items: text and colour, 0 plain, 1 lit, 2 yellow; wide: the widest texts)
+template <class I, class W> void CDX11VideoProcessor::DpBanner(I& items, W& wide) const
+{
+	const std::wstring nm = L"EBL+";
+	if (!m_dpOn) {
+		if (m_view.magic != 0x56574543 || m_view.dpWhy <= 0) return;
+		static const wchar_t* kWhy[] = { L"", L"the projector's program not answering", L"projector not connected", L"not this projector (only the VisionMaster Max)", L"the projector's values weren't read", L"not set by the projector", L"the laser is too hot" };
+		items.push_back({ nm + L" \u00B7 not holding: " + kWhy[std::clamp((int)m_view.dpWhy, 1, 6)], 2 });
+		return;
+	}
+	wide.push_back(nm + L" \u00B7 full laser (bright scene)");
+	wide.push_back(L"Currents 1020 / 585 / 725 \u00B7 39.4 \u00B0C, corrected at 39.4 \u00B0C");
+	if (m_dpState == 3) { items.push_back({ nm + L" \u00B7 starting", 0 }); return; }
+	if (m_dpShownShare < 0.999f) {
+		const float C = std::pow(m_dpShownShare, 1.0f / m_sigGamma);
+		items.push_back({ std::format(L"{} \u00B7 laser {:.0f}% \u00B7 {:.1f}x", nm, m_dpShownShare * 100.0f, 1.0f / m_dpShownShare), 1 });
+		items.push_back({ std::format(L"{} {:.2f}x \u00B7 {}", m_dlShown ? L"Lift per area, up to" : L"Lift", 1.0f / C, m_dpShownPk > C + 0.005f ? L"highlights rolled off" : L"everything fits"), 0 });
+	} else {
+		const wchar_t* why = m_dpState == 2 ? L"menu" : !m_dbMeasure ? L"Look-ahead over 12 needed" : m_laserShownSeq < 0 ? L"look-ahead filling" : L"bright scene";
+		items.push_back({ std::format(L"{} \u00B7 full laser ({})", nm, why), 0 });
+	}
+	const int c = m_view.dpCur, t = m_view.dpTemp;
+	if (c > 0 && t > 0) items.push_back({ std::format(L"Currents {} / {} / {} \u00B7 {:.1f} \u00B0C, corrected at {:.1f} \u00B0C", (c >> 20) & 1023, (c >> 10) & 1023, c & 1023, (t >> 16) / 100.0, (t & 0xFFFF) / 100.0), 0 });
+}
+
+// EBL+'s lift per area. The areas are an edge-following (guided) filter of log2 luminance (linear light, gamma 2.4), worked out as each
+// frame enters the hold on a 960 x 540 grid over the picture, radius 16 grid steps (about 3% of the picture's height), and
+// applied with each pixel's own light when drawn (area = A x pixel + B), so strong edges stay sharp.
+static const char kDlDown[] = R"(
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<float2> o : register(u0);
+cbuffer c : register(b0) { float4 P; uint4 Q; };   // P: the darkest real content, the picture's width, height; Q: left, top
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const uint x0 = Q.x + (uint)floor(id.x * P.y / 960.0), x1 = max(x0 + 1, Q.x + (uint)floor((id.x + 1) * P.y / 960.0));
+	const uint y0 = Q.y + (uint)floor(id.y * P.z / 540.0), y1 = max(y0 + 1, Q.y + (uint)floor((id.y + 1) * P.z / 540.0));
+	float s = 0.0, s2 = 0.0, n = 0.0;
+	for (uint y = y0; y < y1; y++)
+		for (uint x = x0; x < x1; x++) {
+			const float3 l = pow(saturate(src.Load(int3(x, y, 0)).rgb), 2.4);
+			const float lY = max(log2(max(dot(l, float3(0.2126, 0.7152, 0.0722)), 1e-6)), P.x);   // below the darkest real content: left out (noise)
+			s += lY; s2 += lY * lY; n += 1.0;
+		}
+	o[id.y * 960 + id.x] = float2(s, s2) / max(n, 1.0);
+}
+)";
+// box mean, radius 16, running sums: one thread per row (Q.w 0) or per column (Q.w 1)
+static const char kDlBox[] = R"(
+StructuredBuffer<float2> a : register(t0);
+RWStructuredBuffer<float2> o : register(u0);
+cbuffer c : register(b0) { float4 P; uint4 Q; };
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	const bool col = Q.w == 1;
+	const int n = col ? 540 : 960, lines = col ? 960 : 540, R = 16;
+	if ((int)id.x >= lines) return;
+	const int base = col ? (int)id.x : (int)id.x * 960, step = col ? 960 : 1;
+	float2 acc = float2(0.0, 0.0);
+	int cnt = 0;
+	for (int i = 0; i <= R && i < n; i++) { acc += a[base + i * step]; cnt++; }
+	for (int x = 0; x < n; x++) {
+		o[base + x * step] = acc / (float)cnt;
+		const int add = x + R + 1, rem = x - R;
+		if (add < n) { acc += a[base + add * step]; cnt++; }
+		if (rem >= 0) { acc -= a[base + rem * step]; cnt--; }
+	}
+}
+)";
+static const char kDlAB[] = R"(
+StructuredBuffer<float2> a : register(t0);
+RWStructuredBuffer<float2> o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const float2 m = a[id.y * 960 + id.x];
+	const float v = max(m.y - m.x * m.x, 0.0);
+	const float A = v / (v + 4.0);
+	o[id.y * 960 + id.x] = float2(A, m.x - A * m.x);
+}
+)";
+static const char kDlStore[] = R"(
+StructuredBuffer<float2> a : register(t0);
+RWStructuredBuffer<uint> o : register(u0);
+cbuffer c : register(b0) { float4 P; uint4 Q; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const float2 m = a[id.y * 960 + id.x];
+	o[Q.z + id.y * 960 + id.x] = f32tof16(m.x) | (f32tof16(m.y) << 16);
+}
+)";
+// the shown frame's A, B averaged with those of the frames around it in the same shot (triangle weights)
+static const char kDlTime[] = R"(
+StructuredBuffer<uint> a : register(t0);
+RWStructuredBuffer<uint> o : register(u0);
+cbuffer c : register(b0) { uint4 sl[6]; float4 w[6]; uint4 n; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const uint i = id.y * 960 + id.x;
+	float2 r = float2(0.0, 0.0);
+	for (uint k = 0; k < n.x; k++) {
+		const uint u = a[sl[k >> 2][k & 3] + i];
+		r += w[k >> 2][k & 3] * float2(f16tof32(u & 0xffff), f16tof32(u >> 16));
+	}
+	o[i] = f32tof16(r.x) | (f32tof16(r.y) << 16);
+}
+)";
+
+bool CDX11VideoProcessor::DlSetup()
+{
+	if (m_dlTried) return m_dlOk;
+	m_dlTried = true;
+	auto cs = [&](const char* src, CComPtr<ID3D11ComputeShader>& out) {
+		CComPtr<ID3DBlob> b;
+		return SUCCEEDED(CompileShader(src, nullptr, "cs_5_0", &b)) && SUCCEEDED(m_pDevice->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &out));
+	};
+	bool ok = cs(kDlDown, m_pCSDl[0]) && cs(kDlBox, m_pCSDl[1]) && cs(kDlAB, m_pCSDl[2]) && cs(kDlStore, m_pCSDl[3]) && cs(kDlTime, m_pCSDl[4]);
+	// [0] the last 64 frames' packed A, B; [1] [2] [3] working; [4] the shown frame's
+	const UINT N = 960 * 540;
+	const UINT cnt[5] = { N * 64, N, N, N, N }, stride[5] = { 4, 8, 8, 8, 4 };
+	for (int i = 0; i < 5 && ok; i++) {
+		D3D11_BUFFER_DESC bd = { cnt[i] * stride[i], D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, stride[i] };
+		ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_dlBuf[i]));
+		if (ok) {
+			D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+			ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = cnt[i];
+			ok = SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_dlBuf[i], &ud, &m_dlUav[i]));
+		}
+		if (ok) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+			sd.Format = DXGI_FORMAT_UNKNOWN; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd.Buffer.NumElements = cnt[i];
+			ok = SUCCEEDED(m_pDevice->CreateShaderResourceView(m_dlBuf[i], &sd, &m_dlSrv[i]));
+		}
+	}
+	D3D11_BUFFER_DESC cd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&cd, nullptr, &m_dlCB));
+	cd.ByteWidth = 208;
+	ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&cd, nullptr, &m_dlCBT));
+	m_dlOk = ok;
+	for (auto& k : m_dlMapKey) k = LLONG_MIN;
+	LaserLogLine(ok ? "EBL+: lift per area: ready" : "EBL+: lift per area failed to set up: the whole picture is lifted");
+	return ok;
+}
+
+void CDX11VideoProcessor::DlRelease()
+{
+	for (auto& c : m_pCSDl) c.Release();
+	for (int i = 0; i < 5; i++) { m_dlUav[i].Release(); m_dlSrv[i].Release(); m_dlBuf[i].Release(); }
+	m_dlCB.Release(); m_dlCBT.Release();
+	for (auto& k : m_dlMapKey) k = LLONG_MIN;
+	m_dlTried = m_dlOk = false;
+}
+
+void CDX11VideoProcessor::DlPass(int cs, ID3D11ShaderResourceView* in, int out, ID3D11Buffer* cb, UINT gx, UINT gy)
+{
+	ID3D11UnorderedAccessView* uav[1] = { m_dlUav[out] };
+	m_pDeviceContext->CSSetConstantBuffers(0, 1, &cb);
+	m_pDeviceContext->CSSetShaderResources(0, 1, &in);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+	m_pDeviceContext->CSSetShader(m_pCSDl[cs], nullptr, 0);
+	m_pDeviceContext->Dispatch(gx, gy, 1);
+	ID3D11ShaderResourceView* nsrv[1] = {};
+	ID3D11UnorderedAccessView* nuav[1] = {};
+	ID3D11Buffer* ncb[1] = {};
+	m_pDeviceContext->CSSetShaderResources(0, 1, nsrv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	m_pDeviceContext->CSSetConstantBuffers(0, 1, ncb);
+	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
+}
+
+// A held frame's areas into the ring  (once its own numbers are back, a frame or two after it came in: DlHeld)
+void CDX11VideoProcessor::DlStats(const Tex2D_t* in, long long key, const CRect& rect)
+{
+	if (!in || !in->pShaderResource || rect.Width() <= 0 || rect.Height() <= 0 || !DlSetup()) return;
+	const int slot = (int)(key & 63);
+	auto cb = [&](UINT col) {
+		struct { float p[4]; UINT q[4]; } c = { { m_dl[slot].lo, (float)rect.Width(), (float)rect.Height(), 0.0f },
+			{ (UINT)std::max(0L, (long)rect.left), (UINT)std::max(0L, (long)rect.top), (UINT)slot * 960 * 540, col } };
+		m_pDeviceContext->UpdateSubresource(m_dlCB, 0, nullptr, &c, 0, 0);
+	};
+	cb(0); DlPass(0, in->pShaderResource, 1, m_dlCB, 120, 68);   // log light and its square -> [1]
+	DlPass(1, m_dlSrv[1], 2, m_dlCB, 9, 1);                      // rows -> [2]
+	cb(1); DlPass(1, m_dlSrv[2], 3, m_dlCB, 15, 1);              // columns -> [3]: their means
+	DlPass(2, m_dlSrv[3], 2, m_dlCB, 120, 68);                   // A, B -> [2]
+	cb(0); DlPass(1, m_dlSrv[2], 3, m_dlCB, 9, 1);               // rows -> [3]
+	cb(1); DlPass(1, m_dlSrv[3], 2, m_dlCB, 15, 1);              // columns -> [2]: mean A, mean B
+	DlPass(3, m_dlSrv[2], 0, m_dlCB, 120, 68);                   // packed into the ring
+	m_dlMapKey[slot] = key;
+}
+
+// the areas of the held frames whose numbers have come back, oldest first, each once, with its own darkest content (was: as the
+// frame came in, with the last measured frame's: after a cut the shot before's). One a frame; up to 3 to catch up.
+void CDX11VideoProcessor::DlHeld(const CRect& rect)
+{
+	const int ring = (int)m_ClipGuardDelayRing, have = (int)std::min(m_ClipGuardDelayN, m_ClipGuardDelayRing - 1);   // the frames before the newest (at m_ClipGuardDelayPos)
+	for (int age = have, done = 0; age >= 0 && done < 3; age--) {
+		const int i = ((int)m_ClipGuardDelayPos + ring - age) % ring;
+		const long long g = m_cgSlotSeq[i];
+		if (m_dl[(size_t)(g & 63)].key != g || m_dlMapKey[(size_t)(g & 63)] == g) continue;
+		DlStats(&m_ClipGuardDelay[i], g, rect);
+		done++;
+	}
+}
+
+// A frame's numbers, read back: the luma's histogram h[0..255], block sums h[256..831] and counts h[832..1407]
+void CDX11VideoProcessor::DlNumbers(const UINT* h, long long key)
+{
+	DlFrame& q = m_dl[(size_t)(key & 63)];
+	q = DlFrame();
+	double n = 0.0, nz = 0.0, lin = 0.0;
+	for (int i = 0; i < 256; i++) { n += h[i]; if (i) nz += h[i]; lin += h[i] * std::pow(i / 255.0, 2.4); }
+	if (n <= 0.0) return;
+	int p05 = 1, p90 = 0, p995 = 0;   // the darkest real content: the 5th percentile of the codes above black (0)
+	double c = 0.0;
+	if (nz > 0.0) for (int i = 1; i < 256; i++) { c += h[i]; if (c >= 0.05 * nz) { p05 = i; break; } }
+	c = 0.0; bool got90 = false;
+	for (int i = 0; i < 256; i++) {
+		c += h[i];
+		if (!got90 && c >= 0.90 * n) { p90 = i; got90 = true; }
+		if (c >= 0.995 * n) { p995 = i; break; }
+	}
+	q.lo = (float)(2.4 * std::log2(p05 / 255.0));
+	// everything from the scene's average light up gets all of the lift (was: only its brightest 0.5%, so a face in a dark
+	// scene got about half); never above that brightest 0.5%
+	q.hi = std::max((float)std::min(std::log2(std::max(lin / n, 1e-6)), 2.4 * std::log2(std::max(p995, 1) / 255.0)), q.lo + 0.5f);
+	q.lv = (float)std::clamp((lin / n + std::pow(p90 / 255.0, 2.4)) * 0.5 / 0.2 * 100.0, 0.1, 100.0);   // how light the scene is, for cuts
+	for (int i = 0; i < 16; i++) { double s2 = 0.0; for (int j = 0; j < 16; j++) s2 += h[i * 16 + j]; q.hist[i] = (float)(s2 / n); }
+	for (int i = 0; i < 576; i++) q.blk[i] = h[832 + i] ? (float)h[256 + i] / h[832 + i] / 255.0f : -1.0f;
+	q.key = key;
+}
+
+// Is frame g a cut (1), movement inside a shot (2) or neither (0)? -1: not known yet (it needs the 3 frames after it). A cut: a
+// big change from the frame before (block means over 8% on average and the histogram over 30%), or 2 stops of scene light,
+// still there 3 frames later
+int CDX11VideoProcessor::DlChange(long long g)
+{
+	DlFrame& a = m_dl[(size_t)(g & 63)];
+	const DlFrame& b = m_dl[(size_t)((g - 1) & 63)];
+	const DlFrame& l = m_dl[(size_t)((g + 3) & 63)];
+	if (a.key != g || l.key != g + 3) return -1;
+	if (a.chg >= 0) return a.chg;
+	if (b.key != g - 1) return a.chg = 0;
+	auto diff = [](const DlFrame& x, const DlFrame& y, double& blk, double& hd) {
+		double s1 = 0.0, s2 = 0.0; int n1 = 0;
+		for (int i = 0; i < 576; i++) if (x.blk[i] >= 0.0f && y.blk[i] >= 0.0f) { s1 += std::fabs(x.blk[i] - y.blk[i]); n1++; }
+		for (int i = 0; i < 16; i++) s2 += std::fabs(x.hist[i] - y.hist[i]);
+		blk = n1 ? s1 / n1 : 0.0; hd = s2 * 0.5;
+	};
+	double b1, h1, b2, h2;
+	diff(a, b, b1, h1); diff(l, b, b2, h2);
+	const double d1 = std::log2((double)a.lv / b.lv), d3 = std::log2((double)l.lv / b.lv);
+	const bool cut = (b1 > 0.08 && h1 > 0.30 && b2 > 0.08 && h2 > 0.30) || (std::fabs(d1) >= 2.0 && std::fabs(d3) >= 2.0 && d1 * d3 > 0.0);
+	return a.chg = cut ? 1 : (b1 > 0.02 ? 2 : 0);
+}
+
+// The shown frame's areas (bound to t3 for the picture pass) and range, averaged with the frames around it in the same shot:
+// 4 each way while the picture moves, up to 11 before and 12 after on a still one. False: not there (the lift is the
+// whole picture's)
+bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
+{
+	if (!DlWant() || !m_dlOk || s < 0 || m_dpShownShare >= 0.999f) return false;
+	auto have = [&](long long g) { return g >= 0 && m_dlMapKey[(size_t)(g & 63)] == g && m_dl[(size_t)(g & 63)].key == g; };
+	if (!have(s)) return false;
+	bool mv = false;
+	for (long long g = s - 4; g <= s + 4 && !mv; g++) mv = g >= 0 && DlChange(g) == 2;
+	const long long rb = mv ? 4 : 11, ra = mv ? 4 : 12;
+	long long a = s, b = s;
+	while (a > s - rb && DlChange(a) != 1 && have(a - 1)) a--;
+	while (b < s + ra && have(b + 1) && DlChange(b + 1) >= 0 && DlChange(b + 1) != 1) b++;
+	struct { UINT sl[24]; float w[24]; UINT n[4]; } cb = {};
+	float sum = 0.0f;
+	UINT n = 0;
+	for (long long g = a; g <= b && n < 24; g++, n++) {
+		cb.sl[n] = (UINT)(g & 63) * 960 * 540;
+		cb.w[n] = (float)(std::max(rb, ra) + 1 - std::llabs(g - s));
+		sum += cb.w[n];
+	}
+	lo = hi = 0.0f;
+	for (UINT i = 0; i < n; i++) {
+		cb.w[i] /= sum;
+		const DlFrame& q = m_dl[(size_t)((a + i) & 63)];
+		lo += cb.w[i] * q.lo; hi += cb.w[i] * q.hi;
+	}
+	cb.n[0] = n;
+	m_pDeviceContext->UpdateSubresource(m_dlCBT, 0, nullptr, &cb, 0, 0);
+	DlPass(4, m_dlSrv[0], 4, m_dlCBT, 120, 68);
+	ID3D11ShaderResourceView* ps[1] = { m_dlSrv[4] };
+	m_pDeviceContext->PSSetShaderResources(3, 1, ps);   // ClipGuard's UnbindMask takes it off again
+	const ULONGLONG now = GetTickCount64();
+	if (now - m_dlLogT >= 1000) {
+		m_dlLogT = now;
+		char t[260];
+		sprintf_s(t, "EBL+: lift per area: shown frame %lld, laser %.1f%%, no lift at %.2f%% signal, all of it (%.2fx) from %.1f%% up, averaged over frames %lld to %lld%s",
+			s, m_dpShownShare * 100.0f, std::exp2(lo / 2.4f) * 100.0f, std::pow(m_dpShownShare, -1.0f / m_sigGamma), std::exp2(hi / 2.4f) * 100.0f, a, b, mv ? " (moving)" : "");
+		LaserLogLine(t);
+	}
+	return true;
+}
+void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key, const CRect& rect)
 {
 	if (!in || !in->pShaderResource) return;
 	if (key == m_dbLastKey) return;
@@ -9588,21 +10286,23 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
 		CComPtr<ID3DBlob> b;
 		bool ok = SUCCEEDED(CompileShader(kDblHist, nullptr, "cs_5_0", &b)) && SUCCEEDED(m_pDevice->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &m_pCSDbl));
 		if (ok) {
-			D3D11_BUFFER_DESC bd = { 1028, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+			D3D11_BUFFER_DESC bd = { 1666 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
 			ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_dblBuf));
 			if (ok) {
 				D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
 				ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-				ud.Buffer.FirstElement = 0; ud.Buffer.NumElements = 257; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+				ud.Buffer.FirstElement = 0; ud.Buffer.NumElements = 1666; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
 				ok = SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_dblBuf, &ud, &m_dblUav));
 			}
-			D3D11_BUFFER_DESC sd = { 1028, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			D3D11_BUFFER_DESC sd = { 1666 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
 			for (int i = 0; i < 8 && ok; i++) ok = SUCCEEDED(m_pDevice->CreateBuffer(&sd, nullptr, &m_dblStage[i]));
 			D3D11_SAMPLER_DESC smd = {};
 			smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 			smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
 			smd.MaxLOD = D3D11_FLOAT32_MAX;
 			ok = ok && SUCCEEDED(m_pDevice->CreateSamplerState(&smd, &m_dblSmp));
+			D3D11_BUFFER_DESC cbd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+			ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&cbd, nullptr, &m_dblCB));
 		}
 		m_dbOk = ok;
 		LaserLogLine(ok ? "DBLE off at cuts: early measure ready" : "DBLE off at cuts: early measure failed to set up (ClipGuard's own 10 frames are used)");
@@ -9610,18 +10310,40 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
 	if (!m_dbOk) return;
 	// a new run (the first frame, or the setting was off for a while): the early model starts fresh
 	if (m_dbLastKey == LLONG_MIN || key != m_dbLastKey + 1) {
-		for (int i = 0; i < 64; i++) { m_dbFlagKey[i] = LLONG_MIN; m_dbFlag[i] = 0; m_dbRes[i].key = LLONG_MIN; }
+		for (int i = 0; i < 64; i++) { m_dbFlagKey[i] = LLONG_MIN; m_dbFlag[i] = 0; m_dbRes[i].key = LLONG_MIN; m_dpShareA[i] = 1.0f; m_dl[i].key = LLONG_MIN; m_dlMapKey[i] = LLONG_MIN; m_dpKey[i] = LLONG_MIN; m_dpF[i] = DpFrame(); }
+		m_dpFresh = true; m_dpLastAvg = 0.0f; m_dpLastT = 1.0f; m_dpLastA = 0.0f;
 		for (int i = 0; i < 8; i++) m_dblStageKey[i] = LLONG_MIN;
 		m_ClipGuard.EarlyReset();
 		m_dbLaserBefore = 1.0f;
 		m_dbProc = key - 1;
+		m_dpProc = key - 1;
+		m_dpRun = false; m_dpL = 1.0f;
 	}
 	m_dbLastKey = key;
+	{	// 
+		DpFrame& q = m_dpF[(size_t)(key & 63)];
+		q = DpFrame();
+		q.fresh = m_dpFresh;
+		m_dpFresh = false;
+	}
 	const UINT zero[4] = {};
 	m_pDeviceContext->ClearUnorderedAccessViewUint(m_dblUav, zero);
 	ID3D11ShaderResourceView* srv[1] = { in->pShaderResource };
 	ID3D11UnorderedAccessView* uav[1] = { m_dblUav };
 	ID3D11SamplerState* smp[1] = { m_dblSmp };
+	{	// EBL+'s lift per area: the picture between its bars, without the bottom 14% (subtitles)
+		float act[4] = {};
+		if (m_dpOn) {
+			const float W = (float)in->desc.Width, H = (float)in->desc.Height, rh = (float)rect.Height();
+			const bool bars = m_ClipGuard.StableBarsValid();
+			const float t = bars ? std::clamp(m_ClipGuard.StableTopBarFrac(), 0.0f, 0.45f) : 0.0f, bb = bars ? std::clamp(m_ClipGuard.StableBottomBarFrac(), 0.0f, 0.45f) : 0.0f;
+			act[0] = rect.left / W; act[2] = rect.right / W;
+			act[1] = (rect.top + t * rh) / H; act[3] = (rect.top + t * rh + (1.0f - t - bb) * rh * 0.86f) / H;
+		}
+		m_pDeviceContext->UpdateSubresource(m_dblCB, 0, nullptr, act, 0, 0);
+		ID3D11Buffer* cbs[1] = { m_dblCB };
+		m_pDeviceContext->CSSetConstantBuffers(0, 1, cbs);
+	}
 	m_pDeviceContext->CSSetShader(m_pCSDbl, nullptr, 0);
 	m_pDeviceContext->CSSetShaderResources(0, 1, srv);
 	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
@@ -9629,8 +10351,10 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
 	m_pDeviceContext->Dispatch(960 / 8, (540 + 7) / 8, 1);
 	ID3D11ShaderResourceView* nsrv[1] = {};
 	ID3D11UnorderedAccessView* nuav[1] = {};
+	ID3D11Buffer* ncb[1] = {};
 	m_pDeviceContext->CSSetShaderResources(0, 1, nsrv);
 	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	m_pDeviceContext->CSSetConstantBuffers(0, 1, ncb);
 	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
 	const int w = m_dblStageW;
 	m_dblStageW = (m_dblStageW + 1) % 8;
@@ -9645,16 +10369,15 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key)
 // [3] tick, [4] that frame's peak (x10000, -1 not known), [5] counter.
 void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 {
-	(void)frameStartTime;   // 2.165.3: frames are counted now
 	if (!m_pLaser) {
-		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 256, L"Local\\ClipGuard_laser_v1");   // 1.15.0: 256 (the switch plan)   // 1.14.0: 128 (was 64)
-		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 256);
+		if (!m_hLaserMap) m_hLaserMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 512, L"Local\\ClipGuard_laser_v1");   // 1.15.0: 256 (the switch plan)   // 1.14.0: 128 (was 64)
+		if (m_hLaserMap) m_pLaser = (volatile int32_t*)MapViewOfFile(m_hLaserMap, FILE_MAP_WRITE, 0, 0, 512);
 		if (!m_pLaser) return;
 	}
 	const bool use = m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1) && m_blkOk && m_laserShownSeq >= 0;   // 2.165.3 (1.9.0: Video Processor too)
 	int want = -1, peak = -1;
-	int lightPlan[13];   // 1.15.0: laser off on black for the shown frame and the 12 after it (-1 not known)
-	for (int j = 0; j < 13; j++) lightPlan[j] = -1;
+	int lightPlan[23];   // laser off on black for the shown frame and the 12 after it (-1 not known)
+	for (int j = 0; j < 23; j++) lightPlan[j] = -1;
 	long long s = 0;
 	if (use) {
 		s = m_laserShownSeq;   // 2.165.3: the shown frame's count (was its time / frame length)
@@ -9746,7 +10469,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			const DWORD now = GetTickCount();
 			if (now - m_lzTick >= 1000) {
 				if (m_lzTick != 0) {
-					char t[420];
+					char t[520];
 					sprintf_s(t, "%u frames, %u peak known, %u missing, %u readbacks lost, %u black, peak min %d max %d (x10000, black = 200 or less), seen %d ahead, used %.1f frames ahead on average, held %d (on %d / off %d frames early), shown frame %lld, newest measured %lld, %u came back %.1f frames late on average (max %d)",
 						m_lzFrames, m_lzFrames - m_lzMissing, m_lzMissing, m_lzLost, m_lzBlack, m_lzMin == INT_MAX ? -1 : m_lzMin, m_lzMax, (int)lead,
 						m_lzFrames > m_lzMissing ? (double)m_lzAheadSum / (double)(m_lzFrames - m_lzMissing) : -1.0, m_laserT, m_laserOnF, m_laserOffF, s, m_blkLastKey, m_lzColN, m_lzColN ? (double)m_lzColAgeSum / (double)m_lzColN : -1.0, m_lzColAgeMax);
@@ -9766,7 +10489,7 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 	m_pLaser[4] = peak;
 	m_pLaser[6] = m_holdMs;   // 2.167.0: the picture's hold in ms (the player holds the sound by it)
 	{	// 1.11.0: DBLE off at cuts: the shown frame's state for the player (1 = DBLE off), and how many windows so far
-		const bool dbleOff = DbleOffShown();   // 1.11.0: decided early with the 24-frame hold
+		const bool dbleOff = m_dpOn || DbleOffShown();   // EBL is off while EBL+ holds the laser   // 1.11.0: decided early with the 24-frame hold
 		if (dbleOff != m_dbleOffLast) {
 			m_dbleOffLast = dbleOff;
 			char t[260];
@@ -9782,17 +10505,26 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 	// 1.14.0: the capture-to-screen time in this PC (ms, -1 = not capturing), for the capture card's sound
 	m_pLaser[16] = LatencyLive() ? (int32_t)std::lround(m_latTotalMs) : -1;
 	m_pLaser[17] = (int32_t)GetTickCount();
-	{	// 1.15.0: the switches for the shown frame and the 12 after it, so the player can send each one ahead to the laser
-		// app with the moment its frame is shown: [20] / [21] now (QPC ms), [22] the frame length (us), [23] the shown frame,
-		// [24 + j] bits 1 laser off, 2 DBLE off; 8 / 16 = each of those known
-		LARGE_INTEGER qf = {}, qc = {};
-		QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
-		const long long qms = qf.QuadPart > 0 ? (long long)((double)qc.QuadPart * 1000.0 / (double)qf.QuadPart) : 0;
-		m_pLaser[20] = (int32_t)(qms & 0xFFFFFFFF);
-		m_pLaser[21] = (int32_t)(qms >> 32);
-		m_pLaser[22] = (int32_t)(m_rtAvgTimePerFrame > 0 ? m_rtAvgTimePerFrame / 10 : 41708);
+	{	// this moment ([25] / [26], QueryPerformanceCounter, ms, low / high) and the frame length ([27], us), for
+		// the switches sent ahead below
+		LARGE_INTEGER qf, qc; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
+		const long long nowMs = (long long)((double)qc.QuadPart * 1000.0 / (double)qf.QuadPart);
+		m_pLaser[25] = (int32_t)(nowMs & 0xFFFFFFFF);
+		m_pLaser[26] = (int32_t)(nowMs >> 32);
+		m_pLaser[27] = m_rtAvgTimePerFrame > 0 ? (int32_t)(m_rtAvgTimePerFrame / 10) : 41708;
+		// from that moment to the refresh this frame comes up on ([20], us; [21] 1 = known), for EBL+'s levels: the
+		// wait is mostly 17-53 ms and moves with the work a frame takes
+		m_ftDrawn = qc.QuadPart;
+		m_ftAim = m_dpOn ? FrameLockAim(frameStartTime) : 0;
+		m_pLaser[20] = m_ftAim ? (int32_t)std::llround(((double)m_ftAim * 1000.0 / (double)qf.QuadPart - (double)nowMs) * 1000.0) : 0;
+		m_pLaser[21] = m_ftAim ? 1 : 0;
+	}
+	{	// the TITAN's switches for the shown frame and the 12 after it, so the player can send each one ahead to
+		// the laser app with the moment its frame is shown ([25] / [26] now, [27] the frame length): [104 + j] bits 1 laser
+		// off, 2 DBLE off, 4 iris closed; 8 / 16 / 32 = each of those known; [117] the shown frame
 		auto dbleAt = [&](int j) -> int {
 			if (m_laserShownSeq < 0) return -1;
+			if (m_dpOn) return 1;
 			if (j == 0) return DbleOffShown() ? 1 : 0;
 			bool dd = false, dc = false;
 			const bool hs = m_ClipGuard.SnapAhead(j, dd, dc);
@@ -9802,11 +10534,19 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 			if (!hs) return -1;
 			return dc ? 1 : 0;
 		};
-		for (int j = 0; j < 13; j++) {
-			const int l = use ? lightPlan[j] : 0, d = dbleAt(j);
-			m_pLaser[24 + j] = (l >= 0 ? (8 | l) : 0) | (d >= 0 ? (16 | (d << 1)) : 0);
+		// EBL+: bit 64 = it dims, 128 = known, bits 8-23 the frame's light share x 65535. The shown frame's is always
+		// known (full while the look-ahead fills)
+		auto dpAt = [&](int j) -> int {
+			if (!m_dpOn) return 0;
+			const long long k = m_laserShownSeq + j;
+			if (j > 0 && (m_laserShownSeq < 0 || !m_dbMeasure || m_dpKey[(size_t)(k & 63)] != k)) return 0;
+			return 64 | 128 | (std::clamp((int)std::lround(DpShare(m_laserShownSeq < 0 ? -1 : k) * 65535.0f), 1, 65535) << 8);
+		};
+		for (int j = 0; j < 23; j++) {
+			const int l = j < 13 ? (use ? lightPlan[j] : 0) : -1, d = dbleAt(j);
+			m_pLaser[104 + j] = (l >= 0 ? (8 | l) : 0) | (d >= 0 ? (16 | (d << 1)) : 0) | dpAt(j);
 		}
-		m_pLaser[23] = (int32_t)m_laserShownSeq;
+		m_pLaser[127] = (int32_t)m_laserShownSeq;
 	}
 	m_pLaser[5] = (int32_t)++m_laserSeq;
 	m_pLaser[0] = 0x4C415352;   // "LASR"
@@ -11197,6 +11937,12 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			}
 		}
 
+		if (m_lutStep) {
+			StepSetting();
+			const float cb[4] = { 2.2f / m_sigGamma, m_InternalTexFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 0.0f : m_InternalTexFmt == DXGI_FORMAT_R10G10B10A2_UNORM ? 1.0f / 1023.0f : 1.0f / 255.0f, 0.0f, 0.0f };
+			m_pDeviceContext->UpdateSubresource(m_pCBLutGamma, 0, nullptr, cb, 0, 0);
+			hr = TextureCopyRect(*pInputTexture, pRT, rect, rect, m_pPSLutGamma, m_pCBLutGamma, 0, false);
+		}
 		// ClipGuard: measure the finished SDR picture, then apply the highlight
 		// roll-off (and the test views). After every Unplugged stage and the custom
 		// shaders; before interlaced output and the final calibration LUT / dither.
@@ -11206,10 +11952,14 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			const bool bBypass = bPqOut || m_bHDRPassthroughRaw;
 			{	// 1.11.0: DBLE off at cuts, decided early (needs the hold longer than ClipGuard's own 12 frames)
 				const int hold = m_ClipGuard.HoldFrames();
-				m_dbEarly = !bBypass && m_ClipGuard.DbleCutActive() && hold > 12 && (!m_dbTried || m_dbOk);
-				if (m_dbEarly) DbleCollect();
+				DpViewState(bBypass);
+				if (m_dlTried && m_view.dpLift != 1) DlRelease();   // Whole picture: its video memory back
+				m_dbMeasure = !bBypass && (m_ClipGuard.DbleCutActive() || m_dpOn) && hold > 12 && (!m_dbTried || m_dbOk);
+				m_dbEarly = m_dbMeasure && m_ClipGuard.DbleCutActive();
+				if (m_dbMeasure) DbleCollect();
 				// the frame whose measurement BeginFrame reads now: sent to ClipGuard two frames ago, hold - 12 frames old then
 				m_ClipGuard.SetDbleExt(m_dbEarly, m_dbEarly && DbleFlag(m_cgSeq - 1 - (long long)(hold - 12)) == 2);
+				m_ClipGuard.SetDpHold(m_dpOn, m_view.magic == 0x56574543 && m_view.dpProj == 1);
 			}
 			m_ClipGuard.BeginFrame(bBypass, (m_bMLFeaturesReady && m_MLMeanNitsRaw > 0.0f) ? m_MLMeanNitsRaw : -1.0f);
 			{
@@ -11263,6 +12013,9 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			// lands on the frame it was measured on; beyond 2 it can also start
 			// fading a new spot in before the light appears.
 			const Tex2D_t* pShow = pInputTexture;
+			// the gamma a tone-mapped picture's signal has now (LutGammaUpdate), and the shown frame's; 0 = not tone mapped (SDR)
+			const float gamNow = m_pPSCorrection && m_bCorrToSdr && !m_bHDRPassthroughRaw ? (m_lutStep ? m_sigGamma : 2.2f) : 0.0f;
+			float gamShown = gamNow;
 			const UINT la = laT;   // 2.166.0 (was ClipGuard's look-ahead alone)
 			m_rtClipGuardShownDelay = 0;
 			if (!bBypass && la > 0) {
@@ -11286,6 +12039,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					m_pDeviceContext->CopyResource(m_ClipGuardDelay[m_ClipGuardDelayPos].pTexture, pInputTexture->pTexture);
 					const long long seqNew = ++m_cgSeq;   // 2.165.3
 					m_cgSlotSeq[m_ClipGuardDelayPos] = seqNew;
+					m_cgSlotGam[m_ClipGuardDelayPos] = gamNow;
 					// 2.166.0: ClipGuard measures the frame laPre frames older than the newest, once it is there
 					if (!cgMeasured && m_ClipGuardDelayN >= laPre) {
 						cgMeasure(&m_ClipGuardDelay[(m_ClipGuardDelayPos + ring - laPre) % ring]);
@@ -11295,11 +12049,23 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
 					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
-					if (!second && m_dbEarly) DbleMeasure(pInputTexture, seqNew);   // 1.11.0: DBLE off at cuts: the new frame's DBLE level
+					if (!second && m_dbMeasure) DbleMeasure(pInputTexture, seqNew, rect);   // 1.11.0: DBLE off at cuts, EBL+: the new frame's level
+					if (!second && m_dbMeasure && DlWant()) DlHeld(rect);   // EBL+'s lift per area
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
+						gamShown = m_cgSlotGam[(m_ClipGuardDelayPos + 1) % ring];
 						m_rtClipGuardShownDelay = (REFERENCE_TIME)la * m_rtAvgTimePerFrame;
 						m_laserShownSeq = m_cgSlotSeq[(m_ClipGuardDelayPos + 1) % ring];   // 2.165.3: the shown frame's number
+					}
+					else if (m_ClipGuardDelayN > 0) {
+						// the look-ahead just switched on (a film starting): the picture holds on the first kept frame until the hold is full, then runs
+						// on from it, instead of running live and jumping back a second
+						// films too (they ran live for the look-ahead's length, up to 2 s, then jumped back to the start)
+						const UINT first = (m_ClipGuardDelayPos + ring - m_ClipGuardDelayN) % ring;
+						pShow = &m_ClipGuardDelay[first];
+						gamShown = m_cgSlotGam[first];
+						m_rtClipGuardShownDelay = (REFERENCE_TIME)m_ClipGuardDelayN * m_rtAvgTimePerFrame;   // the subtitles stay with it
+						m_laserShownSeq = -1;
 					}
 					else m_laserShownSeq = -1;
 					m_ClipGuardDelayPos = (m_ClipGuardDelayPos + 1) % ring;
@@ -11322,6 +12088,18 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			}
 			if (!cgMeasured) cgMeasure(pInputTexture);   // 2.166.0: the ring not filled yet, or not in use
 
+			// the LUT was changed while this frame was held: its signal to the gamma the new one reads (the same light)
+			float gamE = 1.0f;
+			if (!bBypass && gamShown > 0.0f && gamNow > 0.0f && std::fabs(gamShown - gamNow) > 0.005f && m_pPSLutGamma && m_pCBLutGamma && pShow && pShow->pTexture) {
+				const D3D11_TEXTURE2D_DESC& sd = pShow->desc;
+				const float cb[4] = { gamShown / gamNow, sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 0.0f : sd.Format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1.0f / 1023.0f : 1.0f / 255.0f, 0.0f, 0.0f };
+				m_pDeviceContext->UpdateSubresource(m_pCBLutGamma, 0, nullptr, cb, 0, 0);
+				if (SUCCEEDED(m_lgOut.CheckCreate(m_pDevice, sd.Format, sd.Width, sd.Height, Tex2D_DefaultShaderRTarget))
+					&& SUCCEEDED(TextureCopyRect(*pShow, m_lgOut.pTexture, rect, rect, m_pPSLutGamma, m_pCBLutGamma, 0, false))) {
+					pShow = &m_lgOut;
+					gamE = cb[0];
+				}
+			}
 			// 2.93.2: Depth on the frame about to be shown (after the look-ahead), so a change
 			// shows on the next redraw, paused too, and the look-ahead frames stay as they are.
 			// ClipGuard measured the frame before Depth (Depth never brightens near white).
@@ -11341,6 +12119,26 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				}
 			}
 
+			{	// EBL+: the shown frame's lift, from the same share the laser gets (C = share ^ (1 / gamma), m_sigGamma: what the
+				// laser can show, in signal) and the frame's true brightest pixel
+				const long long k = m_laserShownSeq;
+				const DbRes& r = m_dbRes[(size_t)(k & 63)];
+				if (k >= 0 && m_dpFill) { DpEaseTo(m_dpDim, LLONG_MIN, 1.0f); DpEaseTo(m_dpDim, k, 1.0f); }
+				m_dpFill = k < 0;
+				m_dpShownShare = DpShare(k);
+				m_dpShownPk = (k >= 0 && r.key == k) ? std::pow(r.pk, gamE) : 1.0f;
+				m_ClipGuard.SetDpLift(m_dpShownShare < 0.999f, std::pow(m_dpShownShare, 1.0f / m_sigGamma), m_dpShownPk);
+				// per area: its map and range; none yet (just switched on, or the look-ahead filling): the whole picture
+				float lo = 0.0f, hi = 1.0f;
+				const bool area = DlMap(k, lo, hi);
+				m_ClipGuard.SetDpArea(area, lo, hi);
+				if (m_dpShownShare < 0.999f && area != m_dlShown) {
+					m_dlShown = area;
+					char t[160];
+					sprintf_s(t, "EBL+: lift %s from shown frame %lld", area ? "per area" : "of the whole picture", k);
+					LaserLogLine(t);
+				}
+			}
 			m_ClipGuard.FillMainCB(bBypass, offX, offY, scX, scY, inW);
 			hr = TextureCopyRect(*pShow, pRT, rect, rect, m_ClipGuard.PSMain(), m_ClipGuard.CBMain(), 0, false);
 			m_ClipGuard.UnbindMask();
@@ -12487,6 +13285,7 @@ void CDX11VideoProcessor::Flush()
 
 	m_rtStart = 0;
 	m_SkipGraceT = 0;   // banner "Skipped": the 10 s start again after a seek
+	m_dpFresh = true;
 
 	m_DoviExtensionMetadata = {};
 #ifndef NDEBUG
@@ -12918,6 +13717,7 @@ void CDX11VideoProcessor::LoadSample()
 template <class CI> static std::wstring CgLookAheadText(const CI& ci)
 {
 	const wchar_t* who = ci.laSource == 1 ? L" (Kaleidescape)" : ci.laSource == 2 ? L" (Video Processor)" : ci.laSource == 3 ? L" (Media Player)" : L"";
+	if (ci.lookAhead >= 48) return std::wstring(L"Look-ahead 48 frames") + who;   // 1.16.0
 	if (ci.lookAhead >= 24) return std::wstring(L"Ultra High Performance") + who;   // 1.8.0
 	if (ci.lookAhead >= 12) return std::wstring(L"High Performance") + who;
 	if (ci.lookAhead > 0) return std::format(L"Look-ahead {} frames", ci.lookAhead) + who;
@@ -13400,18 +14200,22 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 			// 2.46.0: the projector mode is always shown.
 			if (m_ClipGuard.MeasuredMode()) {
 				// 2.47.0: the measured model replaces the Guard and Hot spot rules; show what it predicts.
-				g.items.push_back({ m_ClipGuard.ProjectorName(), 0 });   // 2.60.0: DBLE High or DBLE Low
-				g.items.push_back({ L"Firmware V1.3.38", 0 });
+				g.items.push_back({ m_ClipGuard.ProjectorName(), 0 });
+				if (!m_ClipGuard.m_dpVal) g.items.push_back({ L"Firmware V1.3.38", 0 });
 				if (!m_ClipGuard.FixOn()) {
 					g.items.push_back({ L"Guard Off", 2 });
 				} else if (m_ClipGuard.RampStale()) {
 					g.items.push_back({ L"No video: prediction paused", 0 });
 				} else if (m_ClipGuard.Measured()) {
+					if (m_dpOn) DpBanner(g.items, g.wide);
+					else {
 					const float rp = m_ClipGuard.RampPct();
 					g.items.push_back({ rp < 99.5f ? std::format(L"Laser {:.0f}%, clips above {:.0f}", rp, m_ClipGuard.ClipLevel()) : std::wstring(DbleOffShown() ? L"ClipGuard idle (DBLE off)" : L"Laser 100%, no clipping"), rp < 99.5f ? 1 : 0 });   // 1.12.0: says so while DBLE is off
 					if (DbleOffShown()) g.items.push_back({ m_ClipGuard.DbleDarkOff() ? std::format(L"DBLE off (not dark: {} or more)", m_ClipGuard.DbleDarkBelow()) : std::wstring(L"DBLE off (cut)"), 1 });   // 1.11.0
 					else if (m_ClipGuard.DbleDarkActive()) g.items.push_back({ std::format(L"DBLE on (dark: under {})", m_ClipGuard.DbleDarkBelow()), 0 });   // 1.12.0
 					g.items.push_back({ std::format(L"DBLE level {:.0f}", m_ClipGuard.DbleLevel()), 0 });
+					DpBanner(g.items, g.wide);
+					}
 					g.items.push_back({ CgLookAheadText(ci), 0 });
 				} else {
 					g.items.push_back({ L"Measuring", 0 });
@@ -13419,6 +14223,7 @@ void CDX11VideoProcessor::DrawClipGuardOverlay(ID3D11Texture2D* pRenderTarget)
 				h.items.push_back({ L"Predictive model", 0 });
 			} else {
 				g.items.push_back({ L"Projector Universal (Reactive)", 0 });
+				if (m_view.magic == 0x56574543 && m_view.dpProj == 1) DpBanner(g.items, g.wide);
 				if (m_ClipGuard.Ebl()) {   // 1.15.0: the Valerion's EBL, switched by the player
 					if (DbleOffShown()) g.items.push_back({ m_ClipGuard.DbleDarkOff() ? std::format(L"EBL off (not dark: {} or more)", m_ClipGuard.DbleDarkBelow()) : std::wstring(L"EBL off (cut)"), 1 });
 					else if (m_ClipGuard.DbleDarkActive()) g.items.push_back({ std::format(L"EBL on (dark: under {})", m_ClipGuard.DbleDarkBelow()), 0 });

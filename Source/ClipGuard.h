@@ -248,6 +248,7 @@ Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 Texture2D spotMask : register(t2);
 SamplerState sampMask : register(s2);
+StructuredBuffer<uint> dpMap : register(t3);
 
 cbuffer ClipGuardMain : register(b0)
 {
@@ -276,8 +277,11 @@ cbuffer ClipGuardMain : register(b0)
 	float RampKnee;        // ramp squeeze: untouched below this signal
 	float RampPeak;        // ramp squeeze: the shown frame's peak (top of the squeeze)
 	float RampKeep;        // while the laser climbs: pixels at or above this keep their level (2 = none)
-	float RampPad1;
-	float RampPad2;
+	float DpGain;
+	float DpArea;          // 1 = EBL+'s lift per area
+	float DpLo;            // the frame's darkest real content (log2 light): no lift
+	float DpHi;            // its average light: all of the lift from there up
+	float2 RampPad;
 };
 
 struct PS_INPUT
@@ -374,17 +378,19 @@ float LightMask(float2 uv)
 // the frame's peak are squeezed under RampCeil so they keep their detail.
 // While the laser climbs, the pixels at the level DBLE goes by (RampKeep)
 // keep it, so the projector still brings its laser up as it would.
+// the squeeze's ceiling and knee: the frame's (RampCeil, RampKnee), or with EBL+'s lift per area the pixel's own
+static float gCeil = 1.0, gKnee = 1.0;
 float3 Ramp(float3 c)
 {
-	if (RampCeil >= 0.999)
+	if (gCeil >= 0.999)
 		return c;
 	const float m = Max3(c);
 	const float P = RampPeak;
-	const float k = RampKnee;
-	if (P <= RampCeil + 0.005 || m <= k)
+	const float k = gKnee;
+	if (P <= gCeil + 0.005 || m <= k)
 		return c;
 	const float t = (m - k) / max(P - k, 1e-4);
-	const float r = (RampCeil - k) / max(P - k, 1e-4);
+	const float r = (gCeil - k) / max(P - k, 1e-4);
 	float m2 = k + (P - k) * t / (1.0 + t * (1.0 / max(r, 1e-4) - 1.0));
 	m2 = lerp(m2, m, smoothstep(RampKeep - 0.06, RampKeep - 0.03, m));
 	return c * (m2 / m);
@@ -439,6 +445,7 @@ float4 main(PS_INPUT input) : SV_Target
 	const float4 c = tex.Sample(samp, input.Tex);
 	if (Bypass > 0.5)
 		return c;
+	gCeil = RampCeil; gKnee = RampKnee;
 
 	// Picture position, 0..1 across the picture.
 	const float2 mu = (input.Tex - SrcMap.xy) / SrcMap.zw;
@@ -468,8 +475,28 @@ float4 main(PS_INPUT input) : SV_Target
 	const float wEdge = max(fwidth(wRaw), 1e-4);
 	const float2 px = max(float2(abs(ddx(input.Tex.x)), abs(ddy(input.Tex.y))), 1e-7);
 
-	const float3 o = Fix(c.rgb, wRaw, wm.g, wm.b, wm.a, input.Tex);
-
+	float lift = max(DpGain, 1.0);
+	if (DpArea > 0.5) {
+		// EBL+'s lift per area: each pixel's area = A x its own log light + B (guided filter: texture
+		// smoothed over, strong edges kept; noise under the frame's darkest real content left out). From that darkest
+		// content (no lift) to the frame's average light (all of it) the share of the lift rises evenly with the area's
+		// level. The roll-off is the whole picture's, with the pixel's own lift: what it lifts past full is bent under it.
+		const float lY = log2(max(dot(pow(saturate(c.rgb), 2.4), float3(0.2126, 0.7152, 0.0722)), 1e-6));
+		const float2 g = saturate(mu) * float2(960.0, 540.0) - 0.5;
+		const int2 g0 = (int2)floor(g);
+		const float2 fr = g - (float2)g0;
+		float2 AB = float2(0.0, 0.0);
+		[unroll] for (int j = 0; j < 2; j++)
+			[unroll] for (int i = 0; i < 2; i++) {
+				const int2 q = clamp(g0 + int2(i, j), int2(0, 0), int2(959, 539));
+				const uint u = dpMap[q.y * 960 + q.x];
+				AB += (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y) * float2(f16tof32(u & 0xffff), f16tof32(u >> 16));
+			}
+		const float area = AB.x * max(lY, DpLo) + AB.y;
+		lift = pow(lift, saturate((area - DpLo) / max(DpHi - DpLo, 0.5)));
+		gCeil = 1.0 / lift; gKnee = 0.75 * gCeil;
+	}
+	float3 o = Fix(c.rgb, wRaw, wm.g, wm.b, wm.a, input.Tex) * lift;
 	if (View < 0.5)
 		return float4(o, c.a);
 
@@ -541,9 +568,10 @@ struct ClipGuardMainCB
 	float spotCount, anchor, gradeCeil, gradeOn;
 	float spotEase[4][4];
 	float spotPixel, spotRad, rampCeil, rampKnee;
-	float rampPeak, rampKeep, rampPad1, rampPad2;
+	float rampPeak, rampKeep, dpGain, dpArea;   // EBL+'s lift
+	float dpLo, dpHi, rampPad1, rampPad2;
 };
-static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 304, "DBLE cbuffer size");
+static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 320, "DBLE cbuffer size");
 
 class CClipGuard
 {
@@ -1218,6 +1246,17 @@ public:
 	// are inside a window (SetDbleExt); with a shorter hold it decides by itself, at most 10 frames early.
 	bool m_dcExt = false, m_dcExtHold = false;
 	void SetDbleExt(bool use, bool hold) { m_dcExt = use; m_dcExtHold = use && hold; }
+	// EBL+ (Valerion): the program on the projector holds the laser from the player's start to its end. SetDpHold: it does
+	// (DBLE is off: the model's laser is full, nothing is squeezed for DBLE). SetDpLift: the shown frame's lift (C = what
+	// the laser shows now, in signal; P = the frame's true brightest pixel).
+	bool m_dpHold = false, m_dpLift = false;
+	float m_dpC = 1.0f, m_dpP = 1.0f;
+	void SetDpHold(bool h, bool val) { m_dpHold = h; m_dpVal = h && val; }
+	bool m_dpVal = false;
+	void SetDpLift(bool lift, float C, float P) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.0f); }
+	// the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
+	bool m_dpArea = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;
+	void SetDpArea(bool on, float lo, float hi) { m_dpArea = on; m_dpLo = lo; m_dpHi = hi; }
 	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f; bool rising = false, falling = false, have = false; int win = 0; };
 	DcEarly m_de;
 	void EarlyReset() { m_de = DcEarly(); }
@@ -1304,7 +1343,7 @@ public:
 			} else m_ddRun = 0;
 			if (m_ddLag > 0 && --m_ddLag == 0) m_ddFull = m_ddOff;
 		}
-		if (m_dcHold || m_ddFull) {
+		if (m_dcHold || m_ddFull || m_dpHold) {
 			m_rampL = 1.0f;
 			m_rampRising = false;
 			m_rampFalling = false;
@@ -1359,10 +1398,11 @@ public:
 	}
 	bool TitanMode() const { return m_s.projector == 1 || m_s.projector == 3; }
 	// 2.49.0: a measured projector model replaces the Guard and Hot spot rules (2.51.2: the Titan only; the Valerion model was removed).
-	bool MeasuredMode() const { return m_s.projector == 1 || m_s.projector == 3; }
+	bool MeasuredMode() const { return m_s.projector == 1 || m_s.projector == 3 || m_dpVal; }
 	// 2.60.0: the projector row's names (3: Titan Noir Max DBLE Low; 2 was the Valerion, retired).
 	const wchar_t* ProjectorName() const
 	{
+		if (m_dpVal) return L"Valerion Max EBL+";
 		return m_s.projector == 1 ? L"Titan Noir Max DBLE High (Predictive)"
 			: m_s.projector == 3 ? L"Titan Noir Max DBLE Low (Predictive)" : L"Universal (Reactive)";
 	}
@@ -1751,12 +1791,22 @@ public:
 		cb.rampKnee = sn.rampKnee;
 		cb.rampPeak = sn.rampPeak;
 		cb.rampKeep = sn.rampKeep;
+		cb.dpGain = 1.0f;
 		if (MeasuredMode()) {
 			// Titan Noir Max / Valerion Max: the measured model replaces the Guard and Hot spot rules.
 			cb.ceil = 1.0f;
 			cb.spotOn = 0.0f;
 			cb.gradeOn = 0.0f;
 			cb.anchor = 0.0f;
+		}
+		if (m_dpLift && !bypass) {
+			// EBL+ has the laser dimmed: the picture times 1 / C (in signal, as DBLE lifts), and above the
+			// knee (75% of C) a roll-off so the frame's brightest pixel lands at C instead of clipping; ClipGuard's own
+			// squeeze for DBLE is not used on these frames
+			cb.ceil = 1.0f; cb.spotOn = 0.0f; cb.gradeOn = 0.0f; cb.anchor = 0.0f;
+			cb.rampCeil = m_dpC; cb.rampKnee = 0.75f * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;
+			cb.dpGain = 1.0f / m_dpC;
+			if (m_dpArea) { cb.dpArea = 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; }
 		}
 		m_pContext->UpdateSubresource(m_pCBMain, 0, nullptr, &cb, 0, 0);
 		BuildMask(sn);
@@ -1771,6 +1821,7 @@ public:
 	{
 		ID3D11ShaderResourceView* nul = nullptr;
 		m_pContext->PSSetShaderResources(2, 1, &nul);
+		m_pContext->PSSetShaderResources(3, 1, &nul);
 	}
 
 	// ---- cost readout ------------------------------------------------------------------
@@ -2080,7 +2131,8 @@ public:
 		{
 			// 2.68.0: the player says whose look-ahead this is (Media Player / Video Processor).
 			const wchar_t* who = m_s.laSource == 1 ? L" (Kaleidescape)" : m_s.laSource == 2 ? L" (Video Processor)" : m_s.laSource == 3 ? L" (Media Player)" : L"";
-			if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 1.8.0
+			if (m_s.lookAhead >= 48) swprintf_s(v[14], L"48 frames%ls", who);   // 1.16.0
+			else if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 1.8.0
 			else if (m_s.lookAhead >= kHPFrames) swprintf_s(v[14], L"High Performance%ls", who);
 			else if (m_s.lookAhead > 0) swprintf_s(v[14], L"%d frames%ls", m_s.lookAhead, who);
 			else swprintf_s(v[14], L"Off%ls", who);
@@ -2450,7 +2502,8 @@ private:
 		if (v <= 4) return 4;
 		if (v <= 6) return 6;
 		if (v <= 12) return 12; // High Performance
-		return 24;              // 1.8.0: Ultra High Performance (the hold; ClipGuard's method stays at 12)
+		if (v <= 24) return 24; // 2.167.0: Ultra High Performance (the hold; ClipGuard's method stays at 12)
+		return 48;
 	}
 
 	static double NowMs()

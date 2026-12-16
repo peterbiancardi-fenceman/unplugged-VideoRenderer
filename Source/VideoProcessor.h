@@ -227,6 +227,8 @@ public:
 		ema(m_latTotalMs, cap + fwd + wait + draw);
 		m_latTick = GetTickCount64();
 	}
+	// 1.16.0: a film frame dropped because it came too late: its place in the film, how late (ms).
+	virtual void OnFrameSkipped(REFERENCE_TIME, double) {}
 	bool LatencyLive() const { return m_latTotalMs >= 0.0 && GetTickCount64() - m_latTick < 3000; }
 
 	virtual int Type() = 0;

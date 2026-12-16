@@ -1002,10 +1002,21 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 
 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
 
+	// for the skip log: this frame's time and the film's clock before it is taken or dropped
+	const unsigned cgDropped = m_DrawStats.m_dropped;
+	REFERENCE_TIME cgStart = 0, cgStop = 0;
+	CRefTime cgNow;
+	const bool cgTimed = m_State == State_Running && SUCCEEDED(pSample->GetTime(&cgStart, &cgStop)) && SUCCEEDED(StreamTime(cgNow));
+
 	HRESULT hr = PrepareReceive(pSample);
 	ASSERT(m_bInReceive == SUCCEEDED(hr));
 	if (FAILED(hr)) {
 		if (hr == VFW_E_SAMPLE_REJECTED) {
+			if (cgTimed && m_DrawStats.m_dropped != cgDropped) {
+				CAutoLock cVideoLock(&m_InterfaceLock);
+				CAutoLock cRendererLock(&m_RendererLock);
+				if (m_VideoProcessor && m_State == State_Running) m_VideoProcessor->OnFrameSkipped(m_rtStartTime + cgStart, (double)((REFERENCE_TIME)cgNow - cgStart) / 10000.0);
+			}
 			return NOERROR;
 		}
 		return hr;
