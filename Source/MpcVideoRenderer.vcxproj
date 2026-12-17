@@ -161,6 +161,7 @@
     <ClInclude Include="IVideoRenderer.h" />
     <ClInclude Include="MediaSampleSideData.h" />
     <ClInclude Include="face_detect.h" />
+    <ClInclude Include="AiFaces.h" />
     <ClInclude Include="sky_seg.h" />
     <ClInclude Include="person_seg.h" />
     <ClInclude Include="ml_features.h" />

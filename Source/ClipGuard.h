@@ -248,6 +248,7 @@ Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 Texture2D spotMask : register(t2);
 SamplerState sampMask : register(s2);
+StructuredBuffer<uint> dpAi : register(t4);    // 1.16.2: AI per area: each area's extra lift for its detail (log2) and how much of a face it is
 StructuredBuffer<uint> dpMap : register(t3);
 
 cbuffer ClipGuardMain : register(b0)
@@ -485,16 +486,20 @@ float4 main(PS_INPUT input) : SV_Target
 		const float2 g = saturate(mu) * float2(960.0, 540.0) - 0.5;
 		const int2 g0 = (int2)floor(g);
 		const float2 fr = g - (float2)g0;
-		float2 AB = float2(0.0, 0.0);
+		float2 AB = float2(0.0, 0.0), ai = float2(0.0, 0.0);
 		[unroll] for (int j = 0; j < 2; j++)
 			[unroll] for (int i = 0; i < 2; i++) {
 				const int2 q = clamp(g0 + int2(i, j), int2(0, 0), int2(959, 539));
 				const uint u = dpMap[q.y * 960 + q.x];
-				AB += (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y) * float2(f16tof32(u & 0xffff), f16tof32(u >> 16));
+				const float wt = (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y);
+				AB += wt * float2(f16tof32(u & 0xffff), f16tof32(u >> 16));
+				if (DpArea > 1.5) { const uint v = dpAi[q.y * 960 + q.x]; ai += wt * float2(f16tof32(v & 0xffff), f16tof32(v >> 16)); }
 			}
 		const float area = AB.x * max(lY, DpLo) + AB.y;
-		lift = pow(lift, saturate((area - DpLo) / max(DpHi - DpLo, 0.5)));
-		gCeil = 1.0 / lift; gKnee = 0.75 * gCeil;
+		const float share = saturate((area - DpLo) / max(DpHi - DpLo, 0.5));
+		// 2.244.21: AI per area: a face gets all of the lift; dark areas' detail is made stronger (never more than all of the lift)
+		lift = DpArea > 1.5 ? clamp(pow(lift, lerp(share, 1.0, saturate(ai.y))) * exp2(ai.x), min(1.0, lift), lift) : pow(lift, share);
+		gCeil = 1.0 / lift; gKnee = RampKnee / max(RampCeil, 1e-4) * gCeil;   // 1.16.2: the frame's knee share (was 0.75)
 	}
 	float3 o = Fix(c.rgb, wRaw, wm.g, wm.b, wm.a, input.Tex) * lift;
 	if (View < 0.5)
@@ -1250,13 +1255,13 @@ public:
 	// (DBLE is off: the model's laser is full, nothing is squeezed for DBLE). SetDpLift: the shown frame's lift (C = what
 	// the laser shows now, in signal; P = the frame's true brightest pixel).
 	bool m_dpHold = false, m_dpLift = false;
-	float m_dpC = 1.0f, m_dpP = 1.0f;
+	float m_dpC = 1.0f, m_dpP = 1.0f, m_dpK = 0.75f;   // m_dpK 1.16.2: where the roll-off starts, as a share of C
 	void SetDpHold(bool h, bool val) { m_dpHold = h; m_dpVal = h && val; }
 	bool m_dpVal = false;
-	void SetDpLift(bool lift, float C, float P) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.0f); }
+	void SetDpLift(bool lift, float C, float P, float K = 0.75f) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.0f); m_dpK = std::clamp(K, 0.75f, 0.95f); }
 	// the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
-	bool m_dpArea = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;
-	void SetDpArea(bool on, float lo, float hi) { m_dpArea = on; m_dpLo = lo; m_dpHi = hi; }
+	bool m_dpArea = false, m_dpAi = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;   // m_dpAi 1.16.2: AI per area (its map is bound to t4)
+	void SetDpArea(bool on, float lo, float hi, bool ai = false) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; }
 	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f; bool rising = false, falling = false, have = false; int win = 0; };
 	DcEarly m_de;
 	void EarlyReset() { m_de = DcEarly(); }
@@ -1804,9 +1809,9 @@ public:
 			// knee (75% of C) a roll-off so the frame's brightest pixel lands at C instead of clipping; ClipGuard's own
 			// squeeze for DBLE is not used on these frames
 			cb.ceil = 1.0f; cb.spotOn = 0.0f; cb.gradeOn = 0.0f; cb.anchor = 0.0f;
-			cb.rampCeil = m_dpC; cb.rampKnee = 0.75f * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;
+			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 1.16.2: the knee m_dpK of C (was 75%)
 			cb.dpGain = 1.0f / m_dpC;
-			if (m_dpArea) { cb.dpArea = 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; }
+			if (m_dpArea) { cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; }
 		}
 		m_pContext->UpdateSubresource(m_pCBMain, 0, nullptr, &cb, 0, 0);
 		BuildMask(sn);
@@ -1822,6 +1827,7 @@ public:
 		ID3D11ShaderResourceView* nul = nullptr;
 		m_pContext->PSSetShaderResources(2, 1, &nul);
 		m_pContext->PSSetShaderResources(3, 1, &nul);
+		m_pContext->PSSetShaderResources(4, 1, &nul);   // 1.16.2: AI per area
 	}
 
 	// ---- cost readout ------------------------------------------------------------------

@@ -845,7 +845,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_blkLastKey = LLONG_MIN;
 	// 1.11.0: the DBLE level measure's device objects (made again on the next frame)
 	m_pCSDbl.Release(); m_dblBuf.Release(); m_dblUav.Release(); m_dblSmp.Release();
-	m_dblCB.Release(); DlRelease();
+	m_dblCB.Release(); DlRelease(); AiRelease();   // 1.16.2: AI per area
 	// 2.182.0: RIFE's 8-bit output pass (its textures are made again on the next frame; a 10-bit output is left as it was)
 	if (m_rifeOut8) m_rifeFmt = DXGI_FORMAT_UNKNOWN;
 	m_pPSRifeOut8.Release(); m_rifeOut8CB.Release(); m_rifeMidSrv.Release(); m_rifeOut8 = false;
@@ -7201,7 +7201,7 @@ void CDX11VideoProcessor::OnFrameSkipped(REFERENCE_TIME film, double lateMs)
 	const double hz = P > 0 ? (double)fq.QuadPart / (double)P : 0.0, fps = m_rtAvgTimePerFrame > 0 ? 10000000.0 / (double)m_rtAvgTimePerFrame : 0.0;
 	static const char* kRife[] = { "RIFE off", "RIFE made a picture", "RIFE's picture left out", "RIFE made none" };
 	char dp[120] = "EBL+ doesn't hold", t[520];
-	if (m_dpOn) sprintf_s(dp, "EBL+ laser %.1f%% -> %.1f%%, lift%s %.2fx", m_skShare0 * 100.0f, m_skShare1 * 100.0f, m_dlShown ? " per area" : "", std::pow(std::max(m_skShare1, 0.01f), -1.0f / m_sigGamma));
+	if (m_dpOn) sprintf_s(dp, "EBL+ laser %.1f%% -> %.1f%%, lift%s %.2fx", m_skShare0 * 100.0f, m_skShare1 * 100.0f, m_dlShown ? (m_aiShown ? " AI per area" : " per area") : "", std::pow(std::max(m_skShare1, 0.01f), -1.0f / m_sigGamma));
 	_snprintf_s(t, _TRUNCATE, "FRAME SKIPPED: film %lld:%02lld:%02lld.%03lld, %.1f ms late, missing on screen %.1f s from now%s; the frame before it took %.1f ms: drawing %.1f, waiting %.1f, showing %.1f; %s; %s; GPU %d%%, render %.1f ms; film %.3f fps at %.3f Hz, %u holds, %u shifts",
 		ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, lateMs, m_holdMs / 1000.0, m_SkipGraceT < 100000000 ? " (first 10 s, not in F6)" : "",
 		m_skDraw + m_skWait + m_skShow, m_skDraw, m_skWait, m_skShow, kRife[std::clamp(m_skRife, 0, 3)], dp, m_loadGpu, m_loadMs, fps, hz, m_flHolds, m_flShifts);
@@ -9762,6 +9762,7 @@ void CDX11VideoProcessor::DbleCollect()
 		const float avg = nL ? (float)(sumL / nL / 255.0) : 0.0f;
 		if (m_dpOn) DlNumbers(h + 258, m_dblStageKey[i]);
 		DbRes& r = m_dbRes[(size_t)(m_dblStageKey[i] & 63)];
+		for (int j = 0; j < 256; j++) r.hh[j] = (float)h[j];   // 1.16.2
 		m_pDeviceContext->Unmap(m_dblStage[i], 0);
 		r.key = m_dblStageKey[i];
 		r.p = p;
@@ -9916,6 +9917,64 @@ void CDX11VideoProcessor::DpLevels()
 // the light share the laser gets for a frame, and its lift: the rule's, or full while a menu is up, the program is
 // still starting, or the frame isn't measured (the look-ahead filling). going from one to the other takes at most kDpStep
 // a frame too (DpEase), but not while paused: no frames pass then, so at once.
+// DPKNEE BEGIN (1.16.2, as ClipGuard 2.244.23: tested on 11,242 frames of film first)
+// Where one frame's roll-off would start, as a share of the ceiling C (what the laser shows, in signal): of the starts 0.75, 0.76 ... 0.95 the
+// earliest whose detail left above 75% of C is within 0.002 of the best one's. Detail: the frame's patches above 75% of C, each counted by the
+// log of how much the roll-off keeps of its steps there (its slope in log light), so nearly flat parts count heavily. cap: 0.95, back down to
+// 0.75 as the level that 1% of the screen is at or above goes from C to 10% over it (no later start while much of the picture is over C).
+static float DpKneeFor(const float* hh, float share, float pk, float gamE, float G, float& cap)
+{
+	const float C = std::pow(std::clamp(share, 0.0001f, 1.0f), 1.0f / G), P = std::max(std::pow(pk, gamE), C);
+	float acc = 0.0f, q1 = 0.0f;
+	for (int i = 255; i >= 0; i--) { acc += hh[i]; if (acc >= 5184.0f) { q1 = std::pow((float)i / 255.0f, gamE); break; } }
+	const float x = q1 / C;
+	cap = 0.75f + 0.20f * (x <= 1.0f ? 1.0f : std::clamp(1.0f - (x - 1.0f) / 0.10f, 0.0f, 1.0f));
+	if (C >= 0.999f) return 0.75f;
+	auto slope = [&](float m, float ks) {
+		const float k = ks * C;
+		if (P <= C + 0.005f || m <= k) return 1.0f;
+		const float t = (m - k) / (P - k), r = (C - k) / (P - k), a = 1.0f / std::max(r, 1e-4f) - 1.0f, d = 1.0f + t * a, o = k + (P - k) * t / d;
+		return m / (d * d) / o;
+	};
+	double sum = 0.0;
+	for (int i = 1; i < 256; i++) if (std::pow((float)i / 255.0f, gamE) > 0.75f * C) sum += hh[i];
+	if (sum <= 0.0) return 0.75f;
+	float v[21], best = -1e30f;
+	for (int j = 0; j <= 20; j++) {
+		double s = 0.0;
+		for (int i = 1; i < 256; i++) {
+			const float m = std::pow((float)i / 255.0f, gamE);
+			if (m > 0.75f * C && hh[i] > 0.0f) s += hh[i] * std::log(std::max(slope(m, 0.75f + 0.01f * j), 1e-3f));
+		}
+		v[j] = (float)(s / sum);
+		best = std::max(best, v[j]);
+	}
+	for (int j = 0; j <= 20; j++) if (v[j] >= best - 0.002f) return 0.75f + 0.01f * j;
+	return 0.75f;
+}
+// DPKNEE END
+
+float CDX11VideoProcessor::DpKnee(long long k, float gamE, long long& a, long long& b)
+{
+	a = b = k;
+	auto ok = [&](long long g) { return g >= 0 && m_dbRes[(size_t)(g & 63)].key == g && m_dpKey[(size_t)(g & 63)] == g; };
+	if (!ok(k)) return 0.75f;
+	while (a > k - 15 && DpNewShot(a) == 0 && ok(a - 1)) a--;
+	while (b < k + 12 && ok(b + 1) && DpNewShot(b + 1) == 0) b++;
+	double s = 0.0, cs = 0.0; float capK = 0.95f; int n = 0;
+	for (long long g = a; g <= b; g++) {
+		const size_t i = (size_t)(g & 63);
+		const float sh = m_dpShareA[i];
+		if (m_dpKiKey[i] != g || m_dpKiSh[i] != sh || m_dpKiGam[i] != gamE) {
+			m_dpKi[i] = DpKneeFor(m_dbRes[i].hh, sh, m_dbRes[i].pk, gamE, m_sigGamma, m_dpKiCap[i]);
+			m_dpKiKey[i] = g; m_dpKiSh[i] = sh; m_dpKiGam[i] = gamE;
+		}
+		s += m_dpKi[i]; cs += m_dpKiCap[i]; n++;
+		if (g == k) capK = m_dpKiCap[i];
+	}
+	return std::clamp(std::min((float)(s / n), std::min(capK, (float)(cs / n))), 0.75f, 0.95f);
+}
+
 float CDX11VideoProcessor::DpShare(long long key) const
 {
 	if (!m_dpOn || !m_dbMeasure || key < 0 || m_dpKey[(size_t)(key & 63)] != key) return 1.0f;
@@ -9988,7 +10047,7 @@ template <class I, class W> void CDX11VideoProcessor::DpBanner(I& items, W& wide
 	if (m_dpShownShare < 0.999f) {
 		const float C = std::pow(m_dpShownShare, 1.0f / m_sigGamma);
 		items.push_back({ std::format(L"{} \u00B7 laser {:.0f}% \u00B7 {:.1f}x", nm, m_dpShownShare * 100.0f, 1.0f / m_dpShownShare), 1 });
-		items.push_back({ std::format(L"{} {:.2f}x \u00B7 {}", m_dlShown ? L"Lift per area, up to" : L"Lift", 1.0f / C, m_dpShownPk > C + 0.005f ? L"highlights rolled off" : L"everything fits"), 0 });
+		items.push_back({ std::format(L"{} {:.2f}x \u00B7 {}", m_dlShown ? (m_aiShown ? L"Lift AI per area, up to" : L"Lift per area, up to") : L"Lift", 1.0f / C, m_dpShownPk > C + 0.005f ? L"highlights rolled off" : L"everything fits"), 0 });
 	} else {
 		const wchar_t* why = m_dpState == 2 ? L"menu" : !m_dbMeasure ? L"Look-ahead over 12 needed" : m_laserShownSeq < 0 ? L"look-ahead filling" : L"bright scene";
 		items.push_back({ std::format(L"{} \u00B7 full laser ({})", nm, why), 0 });
@@ -10277,6 +10336,267 @@ bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
 	}
 	return true;
 }
+// 2.244.21: AI per area. At draw time, on the 960 x 540 grid of the lift per area and on the frame about to be shown: its faces (from the
+// whole look-ahead, AiFaces.h; soft ovals that follow edges: a guided filter, as the areas) get all of the lift; and the detail, what
+// each grid step differs from its own area, is made stronger by as much as the eye loses there: the steps it sees (PQ) per stop at
+// full laser against those at this laser and lift, with the projector's black in both. Pure black stays black, differences under about
+// 0.12 stop (grain) are left alone, and nothing gets more than all of the lift.
+static const char kAiCommon[] = R"(
+cbuffer c : register(b0) { float4 P; uint4 Q; float4 S; float4 T; float4 box[8]; float4 wt[2]; };
+// P: the darkest real content, the picture's width, height, average light; Q: left, top, faces, column pass; S: laser share, gamma, white nits, black nits; T: the small picture's width, height
+)";
+static const char kAiIn[] = R"(
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<float4> o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const uint x0 = Q.x + (uint)floor(id.x * P.y / 960.0), x1 = max(x0 + 1, Q.x + (uint)floor((id.x + 1) * P.y / 960.0));
+	const uint y0 = Q.y + (uint)floor(id.y * P.z / 540.0), y1 = max(y0 + 1, Q.y + (uint)floor((id.y + 1) * P.z / 540.0));
+	float s = 0.0, s2 = 0.0, n = 0.0;
+	for (uint y = y0; y < y1; y++)
+		for (uint x = x0; x < x1; x++) {
+			const float3 l = pow(saturate(src.Load(int3(x, y, 0)).rgb), 2.4);
+			const float lY = max(log2(max(dot(l, float3(0.2126, 0.7152, 0.0722)), 1e-6)), P.x);
+			s += lY; s2 += lY * lY; n += 1.0;
+		}
+	s /= max(n, 1.0); s2 /= max(n, 1.0);
+	float f = 0.0;
+	const float2 uv = (float2(id.xy) + 0.5) / float2(960.0, 540.0);
+	for (uint i = 0; i < Q.z; i++) {
+		const float2 d = (uv - box[i].xy) / box[i].zw;
+		f = max(f, wt[i >> 2][i & 3] * (1.0 - smoothstep(0.75, 1.25, length(d))));
+	}
+	o[id.y * 960 + id.x] = float4(s, s2, f, s * f);
+}
+)";
+static const char kAiBox[] = R"(
+StructuredBuffer<float4> a : register(t0);
+RWStructuredBuffer<float4> o : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	const bool col = COL == 1;
+	const int n = col ? 540 : 960, lines = col ? 960 : 540, R = 16;
+	if ((int)id.x >= lines) return;
+	const int base = col ? (int)id.x : (int)id.x * 960, step = col ? 960 : 1;
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	int cnt = 0;
+	for (int i = 0; i <= R && i < n; i++) { acc += a[base + i * step]; cnt++; }
+	for (int x = 0; x < n; x++) {
+		o[base + x * step] = acc / (float)cnt;
+		const int add = x + R + 1, rem = x - R;
+		if (add < n) { acc += a[base + add * step]; cnt++; }
+		if (rem >= 0) { acc -= a[base + rem * step]; cnt--; }
+	}
+}
+)";
+static const char kAiAB[] = R"(
+StructuredBuffer<float4> a : register(t0);
+RWStructuredBuffer<float4> o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const float4 m = a[id.y * 960 + id.x];
+	const float v = max(m.y - m.x * m.x, 0.0), A = v / (v + 4.0), F = (m.w - m.x * m.z) / (v + 0.1);
+	o[id.y * 960 + id.x] = float4(A, m.x - A * m.x, F, m.z - F * m.x);
+}
+)";
+static const char kAiOut[] = R"(
+StructuredBuffer<float4> a : register(t0);   // the frame's own areas and faces
+StructuredBuffer<float4> l : register(t1);   // its log light
+RWStructuredBuffer<uint> o : register(u0);
+StructuredBuffer<uint> ar : register(t2);    // the areas the lift goes by (averaged over the frames around it)
+float pq(float n) { const float p = pow(max(n, 1e-7) / 10000.0, 0.1593017578125); return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375); }
+float see(float e, float black) { return pq(S.z * e * 1.0353 + black) - pq(S.z * e * 0.9659 + black); }   // the steps seen in a tenth of a stop
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 960 || id.y >= 540) return;
+	const uint i = id.y * 960 + id.x;
+	const float4 m = a[i];
+	const float lc = l[i].x, base = m.x * lc + m.y;
+	const float face = Q.z > 0 ? saturate(m.z * lc + m.w) : 0.0;
+	const uint u = ar[i];
+	const float area = f16tof32(u & 0xffff) * lc + f16tof32(u >> 16);
+	const float f = lerp(saturate((area - P.x) / max(P.w - P.x, 0.5)), 1.0, face);
+	const float eF = min(exp2(base), 1.0), eD = S.x * eF * pow(S.x, -f);   // the area's light in the film, and as shown
+	const float k = clamp(see(eF, S.w) / max(see(eD, S.w * S.x), 1e-7) - 1.0, 0.0, 3.0);
+	float d = lc - base;
+	d *= d * d / (d * d + 0.0144);
+	d = 1.2 * tanh(d / 1.2);
+	o[i] = f32tof16(k * d / S.y) | (f32tof16(face) << 16);
+}
+)";
+// the small picture the faces are looked for in: each colour's square root in 10 bits
+static const char kAiSmall[] = R"(
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<uint> o : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= 480 || id.y >= 270) return;
+	const float2 sz = float2(P.y / T.x, P.z / T.y);
+	float3 c = float3(0.0, 0.0, 0.0);
+	if (id.x < (uint)T.x && id.y < (uint)T.y)
+		for (int j = 0; j < 4; j++)
+			for (int i = 0; i < 4; i++)
+				c += saturate(src.Load(int3(int2(Q.xy) + int2((float2(id.xy) + (float2(i, j) + 0.5) / 4.0) * sz), 0)).rgb);
+	const uint3 q = (uint3)(sqrt(c / 16.0) * 1023.0 + 0.5);
+	o[id.y * 480 + id.x] = q.r | (q.g << 10) | (q.b << 20);
+}
+)";
+struct AiCB { float p[4]; UINT q[4]; float s[4], t[4], box[8][4], w[8]; };
+
+bool CDX11VideoProcessor::AiSetup()
+{
+	if (m_aiTried) return m_aiOk;
+	m_aiTried = true;
+	auto cs = [&](const std::string& src, CComPtr<ID3D11ComputeShader>& out) {
+		CComPtr<ID3DBlob> b;
+		return SUCCEEDED(CompileShader(std::string(kAiCommon) + src, nullptr, "cs_5_0", &b)) && SUCCEEDED(m_pDevice->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &out));
+	};
+	bool ok = cs(kAiIn, m_pCSAi[0]) && cs(kAiAB, m_pCSAi[2]) && cs(kAiOut, m_pCSAi[3]) && cs(kAiSmall, m_pCSAi[4]);
+	{	// one shader for rows and columns, told by Q.w
+		std::string s = kAiBox;
+		s.replace(s.find("COL == 1"), 8, "Q.w == 1");
+		ok = ok && cs(s, m_pCSAi[1]);
+	}
+	const UINT N = 960 * 540, cnt[5] = { N, N, N, N, 480 * 270 }, stride[5] = { 16, 16, 16, 4, 4 };
+	for (int i = 0; i < 5 && ok; i++) {
+		D3D11_BUFFER_DESC bd = { cnt[i] * stride[i], D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, stride[i] };
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+		ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = cnt[i];
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.Format = DXGI_FORMAT_UNKNOWN; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd.Buffer.NumElements = cnt[i];
+		ok = SUCCEEDED(m_pDevice->CreateBuffer(&bd, nullptr, &m_aiBuf[i])) && SUCCEEDED(m_pDevice->CreateUnorderedAccessView(m_aiBuf[i], &ud, &m_aiUav[i]))
+			&& SUCCEEDED(m_pDevice->CreateShaderResourceView(m_aiBuf[i], &sd, &m_aiSrv[i]));
+	}
+	D3D11_BUFFER_DESC sd = { 480 * 270 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+	for (auto& b : m_aiStage) ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&sd, nullptr, &b));
+	D3D11_BUFFER_DESC cd = { sizeof(AiCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&cd, nullptr, &m_aiCB));
+	for (auto& k : m_aiStageKey) k = LLONG_MIN;
+	m_aiSaid = false;
+	m_aiOk = ok;
+	if (ok) {
+		HRSRC h = FindResourceW(g_hInst, L"CG_YUNET", RT_RCDATA);
+		HGLOBAL g = h ? LoadResource(g_hInst, h) : nullptr;
+		if (g) m_ai.Start(LockResource(g), SizeofResource(g_hInst, h));
+		else LaserLogLine("EBL+: AI per area: the face finder isn't in this build: no faces");
+	}
+	LaserLogLine(ok ? "EBL+: AI per area: ready" : "EBL+: AI per area failed to set up: the lift is per area");
+	return ok;
+}
+
+void CDX11VideoProcessor::AiRelease()
+{
+	m_ai.Stop();
+	for (auto& c : m_pCSAi) c.Release();
+	for (int i = 0; i < 5; i++) { m_aiUav[i].Release(); m_aiSrv[i].Release(); m_aiBuf[i].Release(); }
+	for (auto& b : m_aiStage) b.Release();
+	m_aiCB.Release();
+	m_aiTried = m_aiOk = m_aiShown = false;
+}
+
+void CDX11VideoProcessor::AiPass(int cs, ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b, int out, UINT gx, UINT gy)
+{
+	ID3D11ShaderResourceView* srv[3] = { a, b, cs == 3 ? m_dlSrv[4].p : nullptr };
+	ID3D11UnorderedAccessView* uav[1] = { m_aiUav[out] };
+	ID3D11Buffer* cb[1] = { m_aiCB };
+	m_pDeviceContext->CSSetConstantBuffers(0, 1, cb);
+	m_pDeviceContext->CSSetShaderResources(0, 3, srv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+	m_pDeviceContext->CSSetShader(m_pCSAi[cs], nullptr, 0);
+	m_pDeviceContext->Dispatch(gx, gy, 1);
+	ID3D11ShaderResourceView* nsrv[3] = {};
+	ID3D11UnorderedAccessView* nuav[1] = {};
+	ID3D11Buffer* ncb[1] = {};
+	m_pDeviceContext->CSSetShaderResources(0, 3, nsrv);
+	m_pDeviceContext->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
+	m_pDeviceContext->CSSetConstantBuffers(0, 1, ncb);
+	m_pDeviceContext->CSSetShader(nullptr, nullptr, 0);
+}
+
+// The small pictures that have come back go to the face finder's thread
+void CDX11VideoProcessor::AiCollect()
+{
+	for (int i = 0; i < 8; i++) {
+		if (m_aiStageKey[i] == LLONG_MIN || !m_aiStage[i]) continue;
+		D3D11_MAPPED_SUBRESOURCE ms;
+		if (m_pDeviceContext->Map(m_aiStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) != S_OK) continue;
+		m_ai.Submit(m_aiStageKey[i], (const uint8_t*)ms.pData, 480 * 4, m_aiStageW[i], m_aiStageH[i]);
+		m_pDeviceContext->Unmap(m_aiStage[i], 0);
+		m_aiStageKey[i] = LLONG_MIN;
+	}
+	if (!m_aiSaid && m_ai.State() != 0) {
+		m_aiSaid = true;
+		if (m_ai.State() > 0) LaserLogLine("EBL+: AI per area: the face finder runs");
+		else { char e[400]; sprintf_s(e, "EBL+: AI per area: the face finder didn't start: no faces (%.300ls)", m_ai.Why().c_str()); LaserLogLine(e); }
+	}
+}
+
+// Every second frame entering the look-ahead: made small and sent for reading back
+void CDX11VideoProcessor::AiMeasure(const Tex2D_t* in, long long key, const CRect& rect)
+{
+	if (!in || !in->pShaderResource || rect.Width() <= 0 || rect.Height() <= 0 || !AiSetup()) return;
+	AiCollect();
+	if ((key & 1) || m_ai.State() < 0) return;
+	int slot = -1;
+	for (int i = 0; i < 8 && slot < 0; i++) if (m_aiStageKey[i] == LLONG_MIN) slot = i;
+	if (slot < 0) return;
+	const float sc = std::min(480.0f / rect.Width(), 270.0f / rect.Height());
+	const int w = std::clamp((int)(rect.Width() * sc + 0.5f), 16, 480), h = std::clamp((int)(rect.Height() * sc + 0.5f), 16, 270);
+	AiCB c = {};
+	c.p[1] = (float)rect.Width(); c.p[2] = (float)rect.Height();
+	c.q[0] = (UINT)std::max(0L, (long)rect.left); c.q[1] = (UINT)std::max(0L, (long)rect.top);
+	c.t[0] = (float)w; c.t[1] = (float)h;
+	m_pDeviceContext->UpdateSubresource(m_aiCB, 0, nullptr, &c, 0, 0);
+	AiPass(4, in->pShaderResource, nullptr, 4, 60, 34);
+	m_pDeviceContext->CopyResource(m_aiStage[slot], m_aiBuf[4]);
+	m_aiStageKey[slot] = key; m_aiStageW[slot] = w; m_aiStageH[slot] = h;
+}
+
+// The shown frame's map (bound to t4 for the picture pass). After DlMap: lo, hi and the areas are its.
+bool CDX11VideoProcessor::AiMap(const Tex2D_t* show, long long s, const CRect& rect, float lo, float hi)
+{
+	if (!AiWant() || !m_aiOk || !show || !show->pShaderResource || rect.Width() <= 0 || rect.Height() <= 0) return false;
+	// its shot, as far as it is known: all of the look-ahead, and up to 60 frames back
+	for (long long g = s; g > s - 4; g--) if (DlChange(g) == 1) { m_ai.Cut(g); break; }
+	long long b = s, a = s;
+	bool aCut = false, bCut = false;
+	while (b < s + 60) { const int ch = DlChange(b + 1); if (ch < 0) break; if (ch == 1) { bCut = true; break; } b++; }
+	while (a > s - 14) { const int ch = DlChange(a); if (ch == 1) { aCut = true; break; } if (ch < 0) break; a--; }
+	if (!aCut) a = std::max(0LL, s - 60);   // further back than the cuts are known: CAiFaces knows the shot's first frame (Cut)
+	CAiFaces::Out f[8];
+	const int n = m_ai.At(s, a, b, aCut, bCut, f, 8);
+	AiCB c = {};
+	c.p[0] = lo; c.p[1] = (float)rect.Width(); c.p[2] = (float)rect.Height(); c.p[3] = hi;
+	c.q[0] = (UINT)std::max(0L, (long)rect.left); c.q[1] = (UINT)std::max(0L, (long)rect.top); c.q[2] = (UINT)n;
+	c.s[0] = m_dpShownShare; c.s[1] = m_sigGamma; c.s[2] = std::max((float)m_iSDRDisplayNits, 1.0f); c.s[3] = std::max(m_fHdrDisplayMinNits, 0.0f);
+	for (int i = 0; i < n; i++) { c.box[i][0] = f[i].cx; c.box[i][1] = f[i].cy; c.box[i][2] = f[i].rx; c.box[i][3] = f[i].ry; c.w[i] = f[i].w; }
+	auto up = [&](UINT col) { c.q[3] = col; m_pDeviceContext->UpdateSubresource(m_aiCB, 0, nullptr, &c, 0, 0); };
+	up(0); AiPass(0, show->pShaderResource, nullptr, 0, 120, 68);
+	AiPass(1, m_aiSrv[0], nullptr, 1, 9, 1);
+	up(1); AiPass(1, m_aiSrv[1], nullptr, 2, 15, 1);
+	AiPass(2, m_aiSrv[2], nullptr, 1, 120, 68);
+	up(0); AiPass(1, m_aiSrv[1], nullptr, 2, 9, 1);
+	up(1); AiPass(1, m_aiSrv[2], nullptr, 1, 15, 1);
+	AiPass(3, m_aiSrv[1], m_aiSrv[0], 3, 120, 68);
+	ID3D11ShaderResourceView* ps[1] = { m_aiSrv[3] };
+	m_pDeviceContext->PSSetShaderResources(4, 1, ps);
+	const ULONGLONG now = GetTickCount64();
+	if (now - m_aiLogT >= 1000) {
+		m_aiLogT = now;
+		char t[400]; int k = sprintf_s(t, "EBL+: AI per area: shown frame %lld, shot known from %lld to %lld, white %.0f nits, black %.4f, finding %.1f ms, %d face%s", s, a, b, c.s[2], c.s[3], m_ai.Ms(), n, n == 1 ? "" : "s");
+		for (int i = 0; i < n && k < 340; i++) k += sprintf_s(t + k, sizeof(t) - k, " [%.2f %.2f %.0f%%]", f[i].cx, f[i].cy, f[i].w * 100.0f);
+		LaserLogLine(t);
+	}
+	return true;
+}
+
 void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key, const CRect& rect)
 {
 	if (!in || !in->pShaderResource) return;
@@ -10310,6 +10630,7 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key, const CR
 	if (!m_dbOk) return;
 	// a new run (the first frame, or the setting was off for a while): the early model starts fresh
 	if (m_dbLastKey == LLONG_MIN || key != m_dbLastKey + 1) {
+		m_ai.Clear(); for (auto& k : m_aiStageKey) k = LLONG_MIN;   // 1.16.2: AI per area
 		for (int i = 0; i < 64; i++) { m_dbFlagKey[i] = LLONG_MIN; m_dbFlag[i] = 0; m_dbRes[i].key = LLONG_MIN; m_dpShareA[i] = 1.0f; m_dl[i].key = LLONG_MIN; m_dlMapKey[i] = LLONG_MIN; m_dpKey[i] = LLONG_MIN; m_dpF[i] = DpFrame(); }
 		m_dpFresh = true; m_dpLastAvg = 0.0f; m_dpLastT = 1.0f; m_dpLastA = 0.0f;
 		for (int i = 0; i < 8; i++) m_dblStageKey[i] = LLONG_MIN;
@@ -11953,7 +12274,8 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			{	// 1.11.0: DBLE off at cuts, decided early (needs the hold longer than ClipGuard's own 12 frames)
 				const int hold = m_ClipGuard.HoldFrames();
 				DpViewState(bBypass);
-				if (m_dlTried && m_view.dpLift != 1) DlRelease();   // Whole picture: its video memory back
+				if (m_dlTried && m_view.dpLift < 1) DlRelease();   // Whole picture: its video memory back
+				if (m_aiTried && m_view.dpLift != 2) AiRelease();   // 1.16.2: AI per area
 				m_dbMeasure = !bBypass && (m_ClipGuard.DbleCutActive() || m_dpOn) && hold > 12 && (!m_dbTried || m_dbOk);
 				m_dbEarly = m_dbMeasure && m_ClipGuard.DbleCutActive();
 				if (m_dbMeasure) DbleCollect();
@@ -12051,6 +12373,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					if (!second && m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
 					if (!second && m_dbMeasure) DbleMeasure(pInputTexture, seqNew, rect);   // 1.11.0: DBLE off at cuts, EBL+: the new frame's level
 					if (!second && m_dbMeasure && DlWant()) DlHeld(rect);   // EBL+'s lift per area
+					if (!second && m_dbMeasure && AiWant()) AiMeasure(pInputTexture, seqNew, rect);   // 1.16.2: its faces
 					if (m_ClipGuardDelayN >= la) {
 						pShow = &m_ClipGuardDelay[(m_ClipGuardDelayPos + 1) % ring];
 						gamShown = m_cgSlotGam[(m_ClipGuardDelayPos + 1) % ring];
@@ -12127,15 +12450,28 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				m_dpFill = k < 0;
 				m_dpShownShare = DpShare(k);
 				m_dpShownPk = (k >= 0 && r.key == k) ? std::pow(r.pk, gamE) : 1.0f;
-				m_ClipGuard.SetDpLift(m_dpShownShare < 0.999f, std::pow(m_dpShownShare, 1.0f / m_sigGamma), m_dpShownPk);
+				// 1.16.2: where the roll-off starts (75% of the ceiling before)
+				long long ka = k, kb = k;
+				m_dpShownKnee = m_dpShownShare >= 0.999f ? 0.75f : DpKnee(k, gamE, ka, kb);
+				if (m_dpShownShare < 0.999f) {
+					const ULONGLONG now = GetTickCount64();
+					if (now - m_dpKneeLogT >= 1000) {
+						m_dpKneeLogT = now;
+						char t[200];
+						sprintf_s(t, "EBL+: roll-off: shown frame %lld, laser %.1f%%, starts at %.0f%% of what the laser shows (75%% before 1.16.2), averaged over frames %lld to %lld", k, m_dpShownShare * 100.0f, m_dpShownKnee * 100.0f, ka, kb);
+						LaserLogLine(t);
+					}
+				}
+				m_ClipGuard.SetDpLift(m_dpShownShare < 0.999f, std::pow(m_dpShownShare, 1.0f / m_sigGamma), m_dpShownPk, m_dpShownKnee);
 				// per area: its map and range; none yet (just switched on, or the look-ahead filling): the whole picture
 				float lo = 0.0f, hi = 1.0f;
 				const bool area = DlMap(k, lo, hi);
-				m_ClipGuard.SetDpArea(area, lo, hi);
-				if (m_dpShownShare < 0.999f && area != m_dlShown) {
-					m_dlShown = area;
+				const bool ai = area && AiMap(pShow, k, rect, lo, hi);   // 1.16.2
+				m_ClipGuard.SetDpArea(area, lo, hi, ai);
+				if (m_dpShownShare < 0.999f && (area != m_dlShown || ai != m_aiShown)) {
+					m_dlShown = area; m_aiShown = ai;
 					char t[160];
-					sprintf_s(t, "EBL+: lift %s from shown frame %lld", area ? "per area" : "of the whole picture", k);
+					sprintf_s(t, "EBL+: lift %s from shown frame %lld", ai ? "AI per area" : area ? "per area" : "of the whole picture", k);
 					LaserLogLine(t);
 				}
 			}

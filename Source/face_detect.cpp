@@ -106,19 +106,39 @@ HRESULT CFaceDetect::Init(const std::wstring& modelPath)
 	}
 }
 
-HRESULT CFaceDetect::InitInternal(const std::wstring& modelPath)
+// ClipGuard 2.244.21
+static const std::wstring kNoPath;
+HRESULT CFaceDetect::InitCpu(const void* model, size_t size)
+{
+	if (m_ort) return S_FALSE;
+	if (!PreloadOnnxRuntime()) {
+		m_lastError = L"onnxruntime.dll not found next to .ax";
+		return E_FAIL;
+	}
+	__try {
+		Ort::InitApi(OrtGetApiBase()->GetApi(ORT_API_VERSION));
+		return InitInternal(kNoPath, model, size);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		m_lastError = L"SEH exception";
+		m_ort.reset();
+		return E_FAIL;
+	}
+}
+
+HRESULT CFaceDetect::InitInternal(const std::wstring& modelPath, const void* model, size_t size)
 {
 	try {
 		Log(L"FACE_INIT creating Ort::Env...\n");
 		m_ort = std::make_unique<OrtState>();
 		Log(L"FACE_INIT Ort::Env OK\n");
 
-		m_ort->opts.SetIntraOpNumThreads(1);
+		m_ort->opts.SetIntraOpNumThreads(model ? 2 : 1);   // ClipGuard 2.244.21
 		m_ort->opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 		m_ort->opts.DisableMemPattern();
 		m_ort->opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 
-		try {
+		if (!model) try {
 			Log(L"FACE_INIT adding DirectML EP...\n");
 			OrtSessionOptionsAppendExecutionProvider_DML(m_ort->opts, 0);
 			Log(L"FACE_INIT DirectML EP OK\n");
@@ -131,7 +151,8 @@ HRESULT CFaceDetect::InitInternal(const std::wstring& modelPath)
 		}
 
 		Log(L"FACE_INIT creating session...\n");
-		m_ort->session = std::make_unique<Ort::Session>(m_ort->env, modelPath.c_str(), m_ort->opts);
+		if (model) m_ort->session = std::make_unique<Ort::Session>(m_ort->env, model, size, m_ort->opts);
+		else m_ort->session = std::make_unique<Ort::Session>(m_ort->env, modelPath.c_str(), m_ort->opts);
 		Log(L"FACE_INIT session OK\n");
 
 		Ort::AllocatorWithDefaultOptions alloc;

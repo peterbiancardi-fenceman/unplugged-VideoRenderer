@@ -28,6 +28,7 @@ public:
 	CFaceDetect& operator=(const CFaceDetect&) = delete;
 
 	HRESULT Init(const std::wstring& modelPath);
+	HRESULT InitCpu(const void* model, size_t size);   // ClipGuard 2.244.21: from memory, on the processor
 	void    Shutdown();
 	void    SetLogFile(FILE* f) { m_logFile = f; }
 	void    SetLogEnabled(bool e) { m_logEnabled = e; }
@@ -49,7 +50,7 @@ private:
 	static constexpr float  NMS_THRESH = 0.3f;
 
 	void DetectThread();
-	HRESULT InitInternal(const std::wstring& modelPath);
+	HRESULT InitInternal(const std::wstring& modelPath, const void* model = nullptr, size_t size = 0);
 	void Log(const wchar_t* fmt, ...);
 
 	static float IoU(const FaceBox& a, const FaceBox& b);

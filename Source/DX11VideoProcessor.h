@@ -40,6 +40,7 @@
 #include "face_detect.h"
 #include "sky_seg.h"
 #include "person_seg.h"
+#include "AiFaces.h"   // 2.244.21
 #include "BYTETracker.h"
 #include "ClipGuard.h"
 #include "NeuralUpscale.h"
@@ -1086,7 +1087,7 @@ private:
 	// measured as it enters the hold, with its own compute shader, buffers and readback slots (the black
 	// measure above is not touched). m_dbFlag: 0 DBLE on, 1 DBLE off (before the frame that needs the
 	// laser), 2 DBLE off and the model takes the laser as full; by frame count, like m_blk.
-	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; };   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
+	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; float hh[256] = {}; };   // hh 1.16.2: the count of patches at each level (the roll-off's start)   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
 	DbRes m_dbRes[64];
 	long long m_dbFlagKey[64] = {};
 	BYTE m_dbFlag[64] = {};
@@ -1124,6 +1125,11 @@ private:
 	static float DpRiseTime(float A);
 	int DpNewShot(long long g);
 	void DpLevels();
+	// 1.16.2: where the shown frame's roll-off starts, as a share of the ceiling (0.75-0.95): each frame's own (DpKneeFor, kept per frame in m_dpKi)
+	// averaged over its shot as far as known (15 back, 12 ahead), never later than where more than 1% of the screen is over the ceiling allows
+	float DpKnee(long long k, float gamE, long long& a, long long& b);
+	long long m_dpKiKey[64] = {}; float m_dpKi[64] = {}, m_dpKiCap[64] = {}, m_dpKiSh[64] = {}, m_dpKiGam[64] = {};
+	float m_dpShownKnee = 0.75f; ULONGLONG m_dpKneeLogT = 0;
 	bool m_dpOn = false, m_dpFresh = true;   // m_dpFresh: the next frame is the first of a run (start, seek)
 	int m_dpState = 0;
 	bool m_dpDim = false, m_dpPaused = false, m_dpFill = true;   // dimming allowed (no menu up, not starting); paused; the look-ahead filling
@@ -1144,7 +1150,25 @@ private:
 	CComPtr<ID3D11Buffer> m_dlBuf[5], m_dlCB, m_dlCBT, m_dblCB;
 	CComPtr<ID3D11UnorderedAccessView> m_dlUav[5];
 	CComPtr<ID3D11ShaderResourceView> m_dlSrv[5];
-	bool DlWant() const { return m_dpOn && m_view.dpLift == 1; }
+	bool DlWant() const { return m_dpOn && m_view.dpLift >= 1; }
+	// 2.244.21: AI per area (ViewShared.dpLift 2): per area, with the faces found in the look-ahead (AiFaces.h) given all of the lift and
+	// the dark areas' detail made as visible as it is at full laser
+	bool AiWant() const { return m_dpOn && m_view.dpLift == 2; }
+	CAiFaces m_ai;
+	bool m_aiTried = false, m_aiOk = false, m_aiShown = false, m_aiSaid = false;
+	CComPtr<ID3D11ComputeShader> m_pCSAi[5];
+	CComPtr<ID3D11Buffer> m_aiBuf[5], m_aiCB, m_aiStage[8];   // [0] the shown frame's log light, squares, face; [1] [2] working; [3] its map; [4] the small picture
+	CComPtr<ID3D11UnorderedAccessView> m_aiUav[5];
+	CComPtr<ID3D11ShaderResourceView> m_aiSrv[5];
+	long long m_aiStageKey[8] = {};
+	int m_aiStageW[8] = {}, m_aiStageH[8] = {};
+	ULONGLONG m_aiLogT = 0;
+	bool AiSetup();
+	void AiRelease();
+	void AiPass(int cs, ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b, int out, UINT gx, UINT gy);
+	void AiMeasure(const Tex2D_t* in, long long key, const CRect& rect);
+	void AiCollect();
+	bool AiMap(const Tex2D_t* show, long long s, const CRect& rect, float lo, float hi);
 	bool DlSetup();
 	void DlRelease();
 	void DlPass(int cs, ID3D11ShaderResourceView* in, int out, ID3D11Buffer* cb, UINT gx, UINT gy);
