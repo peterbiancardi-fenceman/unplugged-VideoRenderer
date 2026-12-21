@@ -50,6 +50,9 @@ public:
     CPersonSeg& operator=(const CPersonSeg&) = delete;
 
     HRESULT Init(const std::wstring& modelPath);
+    // on the processor (EBL+'s AI per area), and the soft outline: 0-255 over the picture given (out: width x height)
+    HRESULT InitCpu(const std::wstring& modelPath, int threads);
+    bool DetectSoft(const uint8_t* bgra, int width, int height, int stride, std::vector<uint8_t>& out);
     void    Shutdown();
     void    SetLogFile(FILE* f)   { m_logFile = f; }
     void    SetLogEnabled(bool e) { m_logEnabled = e; }
@@ -65,6 +68,7 @@ private:
     HRESULT InitInternal(const std::wstring& modelPath); // called from the SEH wrapper
     struct OrtState;
     std::unique_ptr<OrtState> m_ort;
+    int    m_cpuThreads = 0;   // 0 = DirectML as before
     int    m_modelW = 0, m_modelH = 0;
     bool   m_ready = false;
     FILE*  m_logFile = nullptr;

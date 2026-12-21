@@ -41,6 +41,7 @@
 #include "sky_seg.h"
 #include "person_seg.h"
 #include "AiFaces.h"   // 2.244.21
+#include "AiPeople.h"
 #include "BYTETracker.h"
 #include "ClipGuard.h"
 #include "NeuralUpscale.h"
@@ -961,6 +962,7 @@ private:
 	unsigned m_skRun = 0;
 	float m_skShare0 = 1.0f, m_skShare1 = 1.0f;
 	void OnFrameSkipped(REFERENCE_TIME film, double lateMs) override;
+	void BeforeRunning() override { m_rife.PreloadWait(); }   // the film's first frame waits for RIFE's engine, loaded on its own thread
 	bool m_bOutGammaWas = false;         // 2.88.1
 	bool OutGammaActive() const;
 	CRect m_bnVideo;                     // 2.88.0: banner: the video rect its top was worked out for
@@ -1087,7 +1089,7 @@ private:
 	// measured as it enters the hold, with its own compute shader, buffers and readback slots (the black
 	// measure above is not touched). m_dbFlag: 0 DBLE on, 1 DBLE off (before the frame that needs the
 	// laser), 2 DBLE off and the model takes the laser as full; by frame count, like m_blk.
-	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; float hh[256] = {}; };   // hh 1.16.2: the count of patches at each level (the roll-off's start)   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
+	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; float hh[256] = {}; float ho[64] = {}; };   // ho: of those in hh[255], how many are at 255 + i (over full)   // hh 1.16.2: the count of patches at each level (the roll-off's start)   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
 	DbRes m_dbRes[64];
 	long long m_dbFlagKey[64] = {};
 	BYTE m_dbFlag[64] = {};
@@ -1113,6 +1115,11 @@ private:
 	static constexpr int kDpLead = 32;
 	static constexpr float kDpStep = 1.10f;
 	static constexpr float kDpDeepest = 1.0f / 12.0f;
+	// up after a cut 50, 30 and 20% in its first three frames, and out of black on the first picture frame at once to the least from which kDpStep still gets there in time
+	// picture frame at once to the least from which kDpStep still gets there in time. m_dpQuick: how many are left
+	static constexpr float kDpQuick[3] = { 1.50f, 1.30f, 1.20f };
+	int m_dpQuick = 0;
+	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
 	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 12 ? d : 8); }   // Deepest dimming, for the frames measured from now on
 	struct DpFrame { long long key = LLONG_MIN; float t = 1.0f, a = 0.0f; bool fresh = false, noPic = false; };
 	DpFrame m_dpF[64];
@@ -1154,6 +1161,24 @@ private:
 	// 2.244.21: AI per area (ViewShared.dpLift 2): per area, with the faces found in the look-ahead (AiFaces.h) given all of the lift and
 	// the dark areas' detail made as visible as it is at full laser
 	bool AiWant() const { return m_dpOn && m_view.dpLift == 2; }
+	// the area filter's edge value (variance of log2 light): 1 with EBL+'s AI per area (halos -25%, flicker -11% on 343 films; was 4),
+	// 4 as before for Per area and for the Valerion's EBL+
+	// the roll-off shaped by the shot's own levels (DpRollTable): AI per area
+	// Whole picture and Per area too (343 films: flattened highlights -70%)
+	bool DpRollShot() const { return true; }   // EBL+ too
+	CComPtr<ID3D11Buffer> m_dpRollBuf; CComPtr<ID3D11ShaderResourceView> m_dpRollSrv;
+	bool DpRollSet(long long a, long long b, float gamE, float C, float P);
+	// what is over full is kept through the tone curve, the grade and the look-ahead, and bent in by EBL+'s roll-off: needs the
+	// 16-bit float texture format; the Unplugged curve (7); EBL+ with AI per area. m_carry: as the running frame goes by it
+	bool m_carry = false;
+	bool CarryWant() const { return m_InternalTexFmt == DXGI_FORMAT_R16G16B16A16_FLOAT && m_dpOn && m_dbMeasure && DpRollShot() && m_view.dpLift == 2 && m_iHdrLocalToneMappingType == 7 && m_pPSCorrection && m_bCorrToSdr && !m_bHDRPassthroughRaw; }
+	// Per area too (343 films: halos -31%)
+	// as a frame's own range (hi - lo, stops) gets small, as in fog, back to 4: 1 from 3 stops up, 4 at 1 stop and under
+	// AI per area: that up to 1.25 stops, 0.3 from 1.75 stops up (fresh exam, 234 films: halos -10%, shimmer -5%)
+	float DpEdge(float range) const { if (m_view.dpLift != 1 && m_view.dpLift != 2) return 4.0f; const float e = 1.0f - std::clamp((range - 1.0f) / 2.0f, 0.0f, 1.0f); return std::pow(4.0f, m_view.dpLift == 2 ? std::lerp(e, -0.868483f, std::clamp((range - 1.25f) / 0.5f, 0.0f, 1.0f)) : e); }
+	CAiPeople m_aiPpl;   // whole people
+	bool PplWant() const { return AiWant(); }   // EBL+ too
+	bool m_pplSaid = false; std::vector<uint8_t> m_pplMap; CComPtr<ID3D11Texture2D> m_pplTex; CComPtr<ID3D11ShaderResourceView> m_pplSrv;
 	CAiFaces m_ai;
 	bool m_aiTried = false, m_aiOk = false, m_aiShown = false, m_aiSaid = false;
 	CComPtr<ID3D11ComputeShader> m_pCSAi[5];
@@ -1169,6 +1194,18 @@ private:
 	void AiMeasure(const Tex2D_t* in, long long key, const CRect& rect);
 	void AiCollect();
 	bool AiMap(const Tex2D_t* show, long long s, const CRect& rect, float lo, float hi);
+	// shape given back in the bright areas (ClipGuard.h Shape), with what is over full kept (m_carry) only
+	bool m_shpTried = false, m_shpOk = false; float m_shpCeil = -1.0f, m_shpWhite = 0.0f, m_shpGam = 0.0f;
+	CComPtr<ID3D11ComputeShader> m_pCSShp[5];
+	CComPtr<ID3D11Buffer> m_shpBuf[5], m_shpCB;   // [0] to [3] working, [4] the map and the film's contrast table
+	CComPtr<ID3D11UnorderedAccessView> m_shpUav[5];
+	CComPtr<ID3D11ShaderResourceView> m_shpSrv[5];
+	bool ShpSetup();
+	void ShpRelease();
+	bool ShpMap(const Tex2D_t* show, const CRect& rect, long long k);
+	struct ShpGrade { long long key = LLONG_MIN; float g = 1.0f, toe = 0.0f, knee = 0.25f, guard = 0.85f, ro = 0.0f, hk = 0.7f; };   // the grade a held frame got (m_lastMLParams)
+	ShpGrade m_shpGrade[64], m_shpGradeT;   // m_shpGradeT: the one in the table
+	void ShpKeep(long long key);
 	bool DlSetup();
 	void DlRelease();
 	void DlPass(int cs, ID3D11ShaderResourceView* in, int out, ID3D11Buffer* cb, UINT gx, UINT gy);

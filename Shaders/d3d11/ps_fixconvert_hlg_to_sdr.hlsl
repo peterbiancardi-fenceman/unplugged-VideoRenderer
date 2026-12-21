@@ -22,6 +22,7 @@ cbuffer PS_PARAMETERS : register(b0)
     float toneLutPqMin;     // the table's index axis, in PQ
     float toneLutPqMax;
     float toneLutSize;      // entries in the table
+    float notFromVP;        // 1 = our own converter made this picture: nothing to repair
 };
 
 struct PS_INPUT
@@ -49,7 +50,8 @@ float4 main(PS_INPUT input) : SV_Target
     float4 color = tex.Sample(samp, input.Tex); // original pixel
 
     // Fix incorrect (unsupported) conversion from YCbCr BT.2020 to RGB in D3D11 VP
-    color = mul(fix_bt2020_matrix, color);
+    if (notFromVP < 0.5)
+        color = mul(fix_bt2020_matrix, color);
 
     // HLG to PQ
     color = saturate(color);

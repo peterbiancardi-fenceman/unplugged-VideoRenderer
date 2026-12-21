@@ -229,6 +229,7 @@ public:
 	}
 	// 1.16.0: a film frame dropped because it came too late: its place in the film, how late (ms).
 	virtual void OnFrameSkipped(REFERENCE_TIME, double) {}
+	virtual void BeforeRunning() {}   // what must be there before the film's clock runs
 	bool LatencyLive() const { return m_latTotalMs >= 0.0 && GetTickCount64() - m_latTick < 3000; }
 
 	virtual int Type() = 0;

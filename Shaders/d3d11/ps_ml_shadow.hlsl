@@ -231,7 +231,7 @@ float4 main(PS_INPUT input) : SV_Target
 	if (IsPQ > 0.5) {
 		color.rgb = LinearToST2084(float4(rgb_out, 0.0), 10000.0).rgb;
 	} else {
-		color.rgb = pow(saturate(rgb_out / SDR_PEAK_NITS), 1.0 / 2.2);
+		color.rgb = pow(clamp(rgb_out / SDR_PEAK_NITS, 0.0, _reserved0 > 0.5 ? 1.6338 : 1.0), 1.0 / 2.2);
 	}
 
 	// Debug heat: green shows the zone gate (independent of strength — so a

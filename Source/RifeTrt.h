@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <algorithm>
 #include "trt/NvInfer.h"
 
@@ -31,6 +32,15 @@ class RifeTrt
 {
 public:
 	~RifeTrt() { Release(); }
+
+	// the libraries and the engine (the slow part) on a thread of their own, from the moment the film is opened.
+	// PreloadWait: until that is done. Init then only makes what belongs to the picture.
+	void Preload()
+	{
+		if (m_ready || m_pre.valid() || m_preOk) return;
+		m_pre = std::async(std::launch::async, [this] { m_why.clear(); return LoadLibs() && LoadEngine(); });
+	}
+	void PreloadWait() { if (m_pre.valid()) m_preOk = m_pre.get(); }
 
 	bool Ready() const { return m_ready; }
 	const std::string& Why() const { return m_why; }   // why it isn't ready (for the log)
@@ -43,11 +53,14 @@ public:
 	// Loads everything for pictures of w x h (the back buffer). False: m_why says why.
 	bool Init(ID3D11Device* dev, UINT w, UINT h)
 	{
-		Release();
+		PreloadWait();
+		const bool pre = m_preOk;
+		if (!pre) Release();
+		m_preOk = false;
 		m_why.clear();
 		m_fails = 0;   // 1.2.4
-		if (!LoadLibs()) return false;
-		if (!LoadEngine()) return false;
+		if (!pre && !LoadLibs()) return false;
+		if (!pre && !LoadEngine()) return false;
 		// 2.141.9: an engine smaller than the picture (same shape): the two pictures are shrunk into
 		// it and the result is scaled back up (bilinear both ways)
 		m_picW = w; m_picH = h;
@@ -247,6 +260,8 @@ public:
 
 	void Release()
 	{
+		PreloadWait();
+		m_preOk = false;
 		m_ready = false;
 		if (m_inRes && cudaGraphicsUnregisterResource_) cudaGraphicsUnregisterResource_(m_inRes);
 		if (m_outRes && cudaGraphicsUnregisterResource_) cudaGraphicsUnregisterResource_(m_outRes);
@@ -705,6 +720,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 	Logger m_log;
 	std::string m_why;
 	bool m_ready = false, m_constDone = false, m_evPending = false;
+	std::future<bool> m_pre;
+	bool m_preOk = false;
 	UINT m_W = 0, m_H = 0, m_PH = 0;
 	UINT m_picW = 0, m_picH = 0;
 	bool m_scaled = false;

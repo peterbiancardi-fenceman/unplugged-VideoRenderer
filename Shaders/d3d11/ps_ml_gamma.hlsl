@@ -130,6 +130,9 @@ float srcLumAt(float2 uv)
 // MLSkyStrength (0 when sky features are off → exactly the global path).
 float applyToneCurve(float x, float sky, float skinW)
 {
+	// (_reserved0 = 1): over full stays as it is (the curve ends at full)
+	if (_reserved0 > 0.5 && x >= 1.0)
+		return x;
 	// 0. Shadow TOE SLOPE — the actuator that REVEALS shadow detail.
 	//
 	// A pedestal (additive, stage 1b in the reconstruction) lifts black to grey and
@@ -180,7 +183,7 @@ float applyToneCurve(float x, float sky, float skinW)
 
 	// 3. Highlight rolloff — softened inside sky so the shoulder keeps the sky's
 	// luminance structure instead of crushing it.
-	if (abs(MLHighlightRolloff) > 0.005 && x > MLHighlightKnee && x < 0.995) {
+	if (abs(MLHighlightRolloff) > 0.005 && x > MLHighlightKnee && x < (_reserved0 > 0.5 ? 1.0 : 0.995)) {   // up to the very end when what is above is kept: no step there
 		float span = max(1.0 - MLHighlightKnee, 0.01);
 		float t = (x - MLHighlightKnee) / span;
 		float shoulder = MLHighlightRolloff * t * t * (1.0 - x);
@@ -255,7 +258,7 @@ float4 main(PS_INPUT input) : SV_Target
 	// strength), interior keeps the full strength-scaled re-anchor (visible sweep).
 	// OFF by default (MLSkinPreserve = 0 → bit-identical legacy); src_tex (t3)
 	// still supplies the per-pixel source luma for the desired target.
-	if (MLSkinPersonStrength > 0.001 && MLSkinPreserve > 0.001 && MLSkinAnchor > 0.01f) {
+	if (MLSkinPersonStrength > 0.001 && MLSkinPreserve > 0.001 && MLSkinAnchor > 0.01f && !(_reserved0 > 0.5 && I_norm > 1.0)) {
 		const float u = skin_gate.Sample(sampGate, saturate(cuv)).r * inContent;
 		if (u > 0.005) {
 			// post-curve OUTPUT luma (reconstruct the grade result, not the input)
@@ -325,7 +328,7 @@ float4 main(PS_INPUT input) : SV_Target
 	if (IsPQ > 0.5) {
 		color.rgb = LinearToST2084(float4(rgb_out, 0.0), 10000.0).rgb;
 	} else {
-		color.rgb = pow(saturate(rgb_out / SDR_PEAK_NITS), 1.0 / 2.2);
+		color.rgb = pow(clamp(rgb_out / SDR_PEAK_NITS, 0.0, _reserved0 > 0.5 ? 1.6338 : 1.0), 1.0 / 2.2);
 	}
 
 	// Debug: sky-mask overlay (validation only — no tone effect yet). Cyan on

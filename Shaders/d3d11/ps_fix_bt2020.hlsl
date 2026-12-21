@@ -6,6 +6,15 @@ SamplerState samp : register(s0);
 
 static const float4x4 fix_bt2020_matrix = mul(ycbcr2020nc_rgb, rgb_ycbcr709);
 
+// the correction pass's constants (SetShaderLuminanceParams): 1 = Output gamut is BT.2020: the colours stay as they are
+cbuffer PS_PARAMETERS : register(b0)
+{
+    float LuminanceScale;
+    float displayMinNits;
+    float outputGamut;
+    float toneLutEnable;
+};
+
 struct PS_INPUT
 {
     float4 Pos : SV_POSITION;
@@ -18,6 +27,9 @@ float4 main(PS_INPUT input) : SV_Target
 
     // Fix incorrect (unsupported) conversion from YCbCr BT.2020 to RGB in D3D11 VP
     color = mul(fix_bt2020_matrix, color);
+
+    if (outputGamut > 0.5)
+        return saturate(color);
 
     // sRGB to Linear
     color = saturate(color);

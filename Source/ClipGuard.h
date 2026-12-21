@@ -249,6 +249,8 @@ SamplerState samp : register(s0);
 Texture2D spotMask : register(t2);
 SamplerState sampMask : register(s2);
 StructuredBuffer<uint> dpAi : register(t4);    // 1.16.2: AI per area: each area's extra lift for its detail (log2) and how much of a face it is
+StructuredBuffer<float> dpRoll : register(t5);  // the roll-off shaped by the shot: 17 ceilings x 256 levels (DpRollTable)
+StructuredBuffer<uint2> shpMap : register(t6);  // 960 x 540: each place's level, its area's level (log2 signal), how much shape and how much grain is there; then 256 steps of shpFilm
 StructuredBuffer<uint> dpMap : register(t3);
 
 cbuffer ClipGuardMain : register(b0)
@@ -282,7 +284,10 @@ cbuffer ClipGuardMain : register(b0)
 	float DpArea;          // 1 = EBL+'s lift per area
 	float DpLo;            // the frame's darkest real content (log2 light): no lift
 	float DpHi;            // its average light: all of the lift from there up
-	float2 RampPad;
+	float DpRollOn;        // 1 = the roll-off goes by dpRoll (the shot's own levels)
+	float ShpOn;           // 1 = shape given back in the bright areas (shpMap)
+	float ShpPeak;         // the shot's peak
+	float ShpPad0, ShpPad1, ShpPad2;
 };
 
 struct PS_INPUT
@@ -381,13 +386,31 @@ float LightMask(float2 uv)
 // keep it, so the projector still brings its laser up as it would.
 // the squeeze's ceiling and knee: the frame's (RampCeil, RampKnee), or with EBL+'s lift per area the pixel's own
 static float gCeil = 1.0, gKnee = 1.0;
+// DPROLL-HLSL BEGIN
+// level m under the pixel's ceiling Cp, up to the frame's peak P: from 75% of the ceiling up, how far each level goes (in log light)
+// is read from the table of the shot (between its 17 ceilings and 256 levels). Untouched below.
+float RollShot(float m, float Cp, float P, float C)
+{
+	const float k = 0.75 * Cp;
+	if (m <= k)
+		return m;
+	const float u = saturate(log2(Cp / C) / max(log2(1.0 / C), 1e-4)) * 16.0;
+	const int i = min((int)u, 15);
+	const float p = saturate((m - k) / (max(P, Cp) - k)) * 255.0;
+	const int j = min((int)p, 254);
+	const float a = lerp(dpRoll[i * 256 + j], dpRoll[i * 256 + j + 1], p - j), b = lerp(dpRoll[i * 256 + 256 + j], dpRoll[i * 256 + 257 + j], p - j);
+	return Cp * exp2(log2(0.75) * (1.0 - lerp(a, b, u - i)));
+}
+// DPROLL-HLSL END
 float3 Ramp(float3 c)
 {
-	if (gCeil >= 0.999)
+	if (gCeil >= 0.999 && !(DpRollOn > 0.5 && RampPeak > 1.002))   // over full: bent in with the laser at full too
 		return c;
 	const float m = Max3(c);
 	const float P = RampPeak;
 	const float k = gKnee;
+	if (DpRollOn > 0.5)
+		return P <= gCeil + (P > 1.0 ? 0.0 : 0.005) ? c : c * (RollShot(m, gCeil, P, RampCeil) / max(m, 1e-6));
 	if (P <= gCeil + 0.005 || m <= k)
 		return c;
 	const float t = (m - k) / max(P - k, 1e-4);
@@ -396,6 +419,43 @@ float3 Ramp(float3 c)
 	m2 = lerp(m2, m, smoothstep(RampKeep - 0.06, RampKeep - 0.03, m));
 	return c * (m2 / m);
 }
+
+)HLSL"
+R"HLSL(
+// SHAPE-HLSL BEGIN
+// in the bright areas the tone curve and the roll-off leave the film's shapes flat. Each area keeps the brightness they give it; what
+// its places differ from it (without the finest pattern) gets the film's own contrast back, as far as shape is stronger there than grain. Never
+// over the pixel's ceiling; where there is only grain or nothing, the picture stays as it is.
+float ShapeOut(float m)
+{
+	const float P = RampPeak;
+	return DpRollOn > 0.5 && !(gCeil >= 0.999 && P <= 1.002) && P > gCeil + (P > 1.0 ? 0.0 : 0.005) ? RollShot(m, gCeil, P, RampCeil) : min(m, gCeil);
+}
+float Shape(float2 mu, float lv)
+{
+	const float2 g = clamp(mu * float2(960.0, 540.0) - 0.5, 0.0, float2(958.999, 538.999));
+	const int2 g0 = (int2)g;
+	const float2 fr = g - (float2)g0;
+	float4 a = float4(0.0, 0.0, 0.0, 0.0);
+	[unroll] for (int j = 0; j < 2; j++)
+		[unroll] for (int i = 0; i < 2; i++) {
+			const uint2 u = shpMap[(g0.y + j) * 960 + g0.x + i];
+			a += (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y) * float4(f16tof32(u.x & 0xffff), f16tof32(u.x >> 16), f16tof32(u.y & 0xffff), f16tof32(u.y >> 16));
+		}
+	const float m = exp2(a.y);
+	const float w = saturate(1.0 - 0.375 * a.w / max(a.z, 1e-7)) * saturate((m / max(ShpPeak, 0.05) - 0.35) / 0.25);
+	if (w <= 0.0)
+		return 1.0;
+	const float sl = saturate((log2(max(ShapeOut(m * 1.03), 1e-5)) - log2(max(ShapeOut(m / 1.03), 1e-5))) / 0.085288);
+	const float gn = 1.0 / asfloat(shpMap[518400 + min((int)(m * 127.5), 255)].x);
+	float d = max(gn - sl, 0.0) * w * (a.x - a.y);
+	if (d > 0.0) {
+		const float h = max(log2(gCeil) - log2(max(lv, 1e-5)), 1e-4);
+		d = d * h / (h + d);
+	}
+	return exp2(d);
+}
+// SHAPE-HLSL END
 
 float3 FixGuard(float3 c, float wRaw, float wGrade, float wAnchor, float gAnchor, float2 uv)
 {
@@ -502,6 +562,8 @@ float4 main(PS_INPUT input) : SV_Target
 		gCeil = 1.0 / lift; gKnee = RampKnee / max(RampCeil, 1e-4) * gCeil;   // 1.16.2: the frame's knee share (was 0.75)
 	}
 	float3 o = Fix(c.rgb, wRaw, wm.g, wm.b, wm.a, input.Tex) * lift;
+	if (ShpOn > 0.5)
+		o *= Shape(saturate(mu), Max3(o) / lift);
 	if (View < 0.5)
 		return float4(o, c.a);
 
@@ -574,9 +636,10 @@ struct ClipGuardMainCB
 	float spotEase[4][4];
 	float spotPixel, spotRad, rampCeil, rampKnee;
 	float rampPeak, rampKeep, dpGain, dpArea;   // EBL+'s lift
-	float dpLo, dpHi, rampPad1, rampPad2;
+	float dpLo, dpHi, dpRollOn, shpOn;
+	float shpPeak, shpPad0, shpPad1, shpPad2;
 };
-static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 320, "DBLE cbuffer size");
+static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 336, "DBLE cbuffer size");
 
 class CClipGuard
 {
@@ -1258,9 +1321,11 @@ public:
 	float m_dpC = 1.0f, m_dpP = 1.0f, m_dpK = 0.75f;   // m_dpK 1.16.2: where the roll-off starts, as a share of C
 	void SetDpHold(bool h, bool val) { m_dpHold = h; m_dpVal = h && val; }
 	bool m_dpVal = false;
-	void SetDpLift(bool lift, float C, float P, float K = 0.75f) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.0f); m_dpK = std::clamp(K, 0.75f, 0.95f); }
+	void SetDpLift(bool lift, float C, float P, float K = 0.75f) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.25f); m_dpK = std::clamp(K, 0.75f, 0.95f); }
 	// the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
 	bool m_dpArea = false, m_dpAi = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;   // m_dpAi 1.16.2: AI per area (its map is bound to t4)
+	bool m_shpOn = false; float m_shpPeak = 1.0f;   // shape given back in the bright areas (its map is bound to t6)
+	bool m_dpRoll = false;   // the roll-off goes by the shot's table (bound to t5)
 	void SetDpArea(bool on, float lo, float hi, bool ai = false) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; }
 	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f; bool rising = false, falling = false, have = false; int win = 0; };
 	DcEarly m_de;
@@ -1812,6 +1877,11 @@ public:
 			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 1.16.2: the knee m_dpK of C (was 75%)
 			cb.dpGain = 1.0f / m_dpC;
 			if (m_dpArea) { cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; }
+			if (m_dpRoll) cb.dpRollOn = 1.0f;
+		}
+		if (m_shpOn && !bypass) {   // with the laser at full too
+			cb.shpOn = 1.0f; cb.shpPeak = m_shpPeak;
+			if (!m_dpLift) { cb.rampCeil = 1.0f; cb.rampPeak = m_shpPeak; cb.dpRollOn = 0.0f; }
 		}
 		m_pContext->UpdateSubresource(m_pCBMain, 0, nullptr, &cb, 0, 0);
 		BuildMask(sn);
@@ -1826,8 +1896,10 @@ public:
 	{
 		ID3D11ShaderResourceView* nul = nullptr;
 		m_pContext->PSSetShaderResources(2, 1, &nul);
-		m_pContext->PSSetShaderResources(3, 1, &nul);
-		m_pContext->PSSetShaderResources(4, 1, &nul);   // 1.16.2: AI per area
+		m_pContext->PSSetShaderResources(3, 1, &nul);   // EBL+'s areas
+		m_pContext->PSSetShaderResources(4, 1, &nul);
+		m_pContext->PSSetShaderResources(5, 1, &nul);
+		m_pContext->PSSetShaderResources(6, 1, &nul);
 	}
 
 	// ---- cost readout ------------------------------------------------------------------

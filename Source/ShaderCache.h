@@ -43,6 +43,51 @@ inline unsigned long long Hash(const std::string& s)
 	return h;
 }
 
+// the store by itself, for CompileShader (every other shader of the renderer)
+inline std::wstring Path(const std::string& key)
+{
+	static const std::wstring dir = Dir();
+	wchar_t file[64];
+	swprintf_s(file, L"\\%016llx.cso", Hash(key));
+	return dir.empty() ? L"" : dir + file;
+}
+
+// A stored shader: only a whole one (its own length is written in it) counts.
+inline bool Load(const std::wstring& path, HMODULE hDll, ID3DBlob** ppBlob)
+{
+	typedef HRESULT(WINAPI* pCreateBlob)(SIZE_T, ID3DBlob**);
+	static pCreateBlob fnCreate = hDll ? (pCreateBlob)GetProcAddress(hDll, "D3DCreateBlob") : nullptr;
+	FILE* f = nullptr;
+	if (path.empty() || !fnCreate || _wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+	fseek(f, 0, SEEK_END);
+	const long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	ID3DBlob* b = nullptr;
+	bool ok = n > 32 && SUCCEEDED(fnCreate((SIZE_T)n, &b)) && b && fread(b->GetBufferPointer(), 1, (size_t)n, f) == (size_t)n;
+	fclose(f);
+	if (ok) {
+		const unsigned char* p = (const unsigned char*)b->GetBufferPointer();
+		unsigned int len = 0;
+		memcpy(&len, p + 24, 4);
+		ok = memcmp(p, "DXBC", 4) == 0 && len == (unsigned int)n;
+	}
+	if (ok) *ppBlob = b;
+	else if (b) b->Release();
+	return ok;
+}
+
+inline void Save(const std::wstring& path, ID3DBlob* b)
+{
+	if (path.empty() || !b) return;
+	const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+	FILE* f = nullptr;
+	if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) return;
+	const size_t n = b->GetBufferSize();
+	const bool ok = fwrite(b->GetBufferPointer(), 1, n, f) == n;
+	if (fclose(f) == 0 && ok) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+	else DeleteFileW(tmp.c_str());
+}
+
 // Compiles src for target (entry "main"), or loads it from the cache. name is for the log.
 inline bool Compile(const char* src, const char* target, const char* name, ID3DBlob** ppBlob)
 {

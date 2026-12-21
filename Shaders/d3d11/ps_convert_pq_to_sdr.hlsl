@@ -124,7 +124,7 @@ cbuffer PS_PARAMETERS : register(b0)
     // Slots 34/35 carried the DV identity transfer's flag and peak until it was removed:
     // DV is now ONE case (Hable + taste) whether it arrives from a player or a file, so
     // there is nothing left to flag. Padding again; buffer is 40 floats / 160 bytes.
-    float _padD0;
+    float carryOver;        // 1 = what is over full is kept (16-bit float), EBL+'s roll-off bends it in at the end. Slot 34
     float _padD1;
     // Exposure trim as a precomputed INPUT gain, 2^(trim/3), trim in thirds of a stop
     // over -3..+3. Applied before the curve so brightening is absorbed by the shoulder
@@ -974,6 +974,10 @@ float4 main(PS_INPUT input) : SV_Target
     // colour so the max channel lands on 1.0 clips the WHITE first and keeps the
     // blue — the top stays neutral, and only deep-highlight headroom is given up,
     // which is the same trade madVR's peak-onto-white makes.
+    if (carryOver > 0.5 && toneCurveSelection > 6.5 && toneCurveSelection < 7.5) {
+        color.rgb = pow(clamp(color.rgb, 0.0, 1.6338), 1.0 / 2.2);   // up to 1.25 in signal
+        return color;
+    }
     const float mTop = max(color.r, max(color.g, color.b));
     if (mTop > 1.0f) {
         color.rgb = color.rgb / mTop;

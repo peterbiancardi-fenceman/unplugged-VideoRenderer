@@ -126,7 +126,7 @@ float4 GamutConstrain(float4 c)
 	// treats a 709 colour as 2020 and shrinks the gamut twice — which is exactly what
 	// washed a whole frame out the first time this moved.
 	const float3 lin = pow(max(c.rgb, 0.0), 2.2);
-	c.rgb = pow(saturate(Colorspace_Gamut_Constrain(lin, MLGamutCap)), 1.0 / 2.2);
+	c.rgb = pow(clamp(Colorspace_Gamut_Constrain(lin, MLGamutCap), 0.0, _reserved0 > 0.5 ? 1.6338 : 1.0), 1.0 / 2.2);
 	return c;
 }
 
@@ -271,7 +271,7 @@ float4 main(PS_INPUT input) : SV_Target
 	if (IsPQ > 0.5) {
 		color.rgb = LinearToST2084(float4(rgb_out, 0.0), 10000.0).rgb;
 	} else {
-		color.rgb = pow(saturate(rgb_out / SDR_PEAK_NITS), 1.0 / 2.2);
+		color.rgb = pow(clamp(rgb_out / SDR_PEAK_NITS, 0.0, _reserved0 > 0.5 ? 1.6338 : 1.0), 1.0 / 2.2);
 	}
 
 	return GamutConstrain(color);

@@ -31,6 +31,7 @@
 #include "VideoRendererInputPin.h"
 #include "../Include/Version.h"
 #include "VideoRenderer.h"
+#include "CubeText.h"
 #include "SubPic/XySubPicProvider.h"
 #include "SubPic/XySubPicQueueImpl.h"
 
@@ -1233,6 +1234,7 @@ STDMETHODIMP CMpcVideoRenderer::Run(REFERENCE_TIME rtStart)
 STDMETHODIMP CMpcVideoRenderer::Pause()
 {
 	DLog(L"CMpcVideoRenderer::Pause()");
+	if (m_VideoProcessor) m_VideoProcessor->BeforeRunning();   // the clock starts after this
 	LogLine("renderer: Pause (transport)");
 
 	m_filterState = State_Paused;
@@ -2703,6 +2705,13 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 			std::string path((const char*)value, (size_t)size);
 			while (!path.empty() && (path.back() == '\0' || path.back() == '\n' || path.back() == '\r')) {
 				path.pop_back();
+			}
+
+			if (!path.empty()) {   // the file is read before the drawing is held
+				wchar_t wp[MAX_PATH] = {};
+				int n = 0;
+				std::vector<float> lut;
+				if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wp, MAX_PATH)) cubetext::ReadKept(wp, n, lut);
 			}
 
 			CAutoLock cRendererLock(&m_RendererLock);

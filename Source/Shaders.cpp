@@ -20,6 +20,7 @@
 
 #include "stdafx.h"
 #include <D3Dcompiler.h>
+#include "ShaderCache.h"
 #include "Helper.h"
 #include "resource.h"
 #include "IVideoRenderer.h"
@@ -41,6 +42,12 @@ HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefin
 		return E_FAIL;
 	}
 
+	// built once, then read from disk. Built while the film ran they made its first frames late: 1.4 s of skipped film at every start
+	std::string key = std::string(pTarget) + "\n";
+	for (const D3D_SHADER_MACRO* d = pDefines; d && d->Name; d++) key += std::string(d->Name) + "=" + (d->Definition ? d->Definition : "") + "\n";
+	const std::wstring stored = shadercache::Path(key + srcCode);
+	if (shadercache::Load(stored, s_hD3dcompilerDll, ppShaderBlob)) return S_OK;
+
 	ID3DBlob* pErrorBlob = nullptr;
 	HRESULT hr = s_fnD3DCompile(
 		srcCode.c_str(), srcCode.size(), nullptr, pDefines, nullptr,
@@ -59,6 +66,7 @@ HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefin
 	}
 
 	SAFE_RELEASE(pErrorBlob);
+	if (SUCCEEDED(hr)) shadercache::Save(stored, *ppShaderBlob);
 
 	return hr;
 }

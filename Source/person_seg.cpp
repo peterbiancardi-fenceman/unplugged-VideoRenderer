@@ -105,11 +105,12 @@ HRESULT CPersonSeg::InitInternal(const std::wstring& modelPath)
 {
     try {
         m_ort = std::make_unique<OrtState>();
-        m_ort->opts.SetIntraOpNumThreads(1);
+        m_ort->opts.SetIntraOpNumThreads(m_cpuThreads > 0 ? m_cpuThreads : 1);
+        if (m_cpuThreads > 0) m_ort->opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
         m_ort->opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         m_ort->opts.DisableMemPattern();
         m_ort->opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        try {
+        if (m_cpuThreads <= 0) try {
             OrtSessionOptionsAppendExecutionProvider_DML(m_ort->opts, 0);
             Log(L"PSEG_INIT DirectML EP OK\n");
         }
@@ -147,6 +148,74 @@ HRESULT CPersonSeg::InitInternal(const std::wstring& modelPath)
         m_ort.reset();
         return E_FAIL;
     }
+}
+
+HRESULT CPersonSeg::InitCpu(const std::wstring& modelPath, int threads)
+{
+    m_cpuThreads = std::max(threads, 1);
+    return Init(modelPath);
+}
+
+// the people's outline, soft: each person's own mask inside its box, times how sure the model is (0 at 0.25, 1 from 0.5 up);
+// the strongest where they overlap. As tested on 343 films.
+bool CPersonSeg::DetectSoft(const uint8_t* bgra, int width, int height, int stride, std::vector<uint8_t>& out)
+{
+    out.assign((size_t)std::max(width, 0) * std::max(height, 0), 0);
+    if (!m_ready || !bgra || !m_ort || !m_ort->session || width < 2 || height < 2) return false;
+    const int mW = m_modelW, mH = m_modelH;
+    const float scale = std::min((float)mW / width, (float)mH / height);
+    const int sW = std::min((int)(width * scale + 0.5f), mW), sH = std::min((int)(height * scale + 0.5f), mH), padX = (mW - sW) / 2, padY = (mH - sH) / 2;
+    const size_t px = (size_t)mW * mH;
+    std::vector<float> x(3 * px, 114.0f / 255.0f);
+    for (int ry = 0; ry < sH; ry++) {
+        const float fy0 = std::clamp((ry + 0.5f) * height / sH - 0.5f, 0.0f, height - 1.0f);
+        const int y0 = (int)fy0, y1 = std::min(y0 + 1, height - 1); const float fy = fy0 - y0;
+        for (int rx = 0; rx < sW; rx++) {
+            const float fx0 = std::clamp((rx + 0.5f) * width / sW - 0.5f, 0.0f, width - 1.0f);
+            const int x0 = (int)fx0, x1 = std::min(x0 + 1, width - 1); const float fx = fx0 - x0;
+            const uint8_t *a = bgra + (size_t)y0 * stride + x0 * 4, *b = bgra + (size_t)y0 * stride + x1 * 4, *c = bgra + (size_t)y1 * stride + x0 * 4, *d = bgra + (size_t)y1 * stride + x1 * 4;
+            const size_t i = (size_t)(ry + padY) * mW + rx + padX;
+            for (int k = 0; k < 3; k++)
+                x[k * px + i] = ((a[2 - k] * (1 - fx) + b[2 - k] * fx) * (1 - fy) + (c[2 - k] * (1 - fx) + d[2 - k] * fx) * fy) / 255.0f;
+        }
+    }
+    std::array<int64_t, 4> shape = { 1, 3, mH, mW };
+    auto in = Ort::Value::CreateTensor<float>(m_ort->memInfo, x.data(), x.size(), shape.data(), shape.size());
+    std::vector<Ort::Value> outputs;
+    try { outputs = m_ort->session->Run(Ort::RunOptions{ nullptr }, m_ort->inputNames.data(), &in, 1, m_ort->outputNames.data(), m_ort->outputNames.size()); }
+    catch (const Ort::Exception& e) { m_lastError = L"Ort: " + A2WStr(e.what()); return false; }
+    const float *dets = nullptr, *proto = nullptr;
+    int nDets = 0, pC = 0, pH = 0, pW = 0;
+    for (auto& o : outputs) {
+        const auto sh = o.GetTensorTypeAndShapeInfo().GetShape();
+        if (!dets && sh.size() == 3 && sh[2] >= 38) { dets = o.GetTensorData<float>(); nDets = (int)sh[1]; }
+        else if (!proto && sh.size() == 4) { proto = o.GetTensorData<float>(); pC = (int)sh[1]; pH = (int)sh[2]; pW = (int)sh[3]; }
+    }
+    if (!dets || !proto) return false;
+    std::vector<float> m((size_t)pW * pH);
+    for (int i = 0; i < nDets; i++) {
+        const float* r = dets + (size_t)i * 38;
+        if (r[4] < 0.25f || r[5] != 0.0f || r[2] <= r[0] || r[3] <= r[1]) continue;
+        const float sure = std::min(1.0f, (r[4] - 0.25f) / 0.25f);
+        std::fill(m.begin(), m.end(), 0.0f);
+        for (int c = 0; c < pC; c++) { const float k = r[6 + c]; const float* q = proto + (size_t)c * m.size(); for (size_t p = 0; p < m.size(); p++) m[p] += k * q[p]; }
+        for (float& v : m) v = 1.0f / (1.0f + std::exp(-std::clamp(v, -50.0f, 50.0f)));
+        // its box in the picture given
+        const int bx0 = std::max(0, (int)std::floor((std::floor(r[0]) - padX) * width / sW)), bx1 = std::min(width, (int)std::ceil((std::ceil(r[2]) - padX) * width / sW));
+        const int by0 = std::max(0, (int)std::floor((std::floor(r[1]) - padY) * height / sH)), by1 = std::min(height, (int)std::ceil((std::ceil(r[3]) - padY) * height / sH));
+        for (int y = by0; y < by1; y++) {
+            const float py = std::clamp((((y + 0.5f) * sH / height) + padY) * pH / mH - 0.5f, 0.0f, pH - 1.0f);
+            const int y0 = (int)py, y1 = std::min(y0 + 1, pH - 1); const float fy = py - y0;
+            for (int xx = bx0; xx < bx1; xx++) {
+                const float ppx = std::clamp((((xx + 0.5f) * sW / width) + padX) * pW / mW - 0.5f, 0.0f, pW - 1.0f);
+                const int x0 = (int)ppx, x1 = std::min(x0 + 1, pW - 1); const float fx = ppx - x0;
+                const float v = ((m[(size_t)y0 * pW + x0] * (1 - fx) + m[(size_t)y0 * pW + x1] * fx) * (1 - fy) + (m[(size_t)y1 * pW + x0] * (1 - fx) + m[(size_t)y1 * pW + x1] * fx) * fy) * sure;
+                uint8_t& o = out[(size_t)y * width + xx];
+                o = std::max(o, (uint8_t)(v * 255.0f + 0.5f));
+            }
+        }
+    }
+    return true;
 }
 
 void CPersonSeg::Shutdown()
