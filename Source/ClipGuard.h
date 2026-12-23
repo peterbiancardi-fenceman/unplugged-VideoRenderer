@@ -1876,7 +1876,17 @@ public:
 			cb.ceil = 1.0f; cb.spotOn = 0.0f; cb.gradeOn = 0.0f; cb.anchor = 0.0f;
 			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 1.16.2: the knee m_dpK of C (was 75%)
 			cb.dpGain = 1.0f / m_dpC;
-			if (m_dpArea) { cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; }
+			if (m_dpArea) {
+				cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi;
+				// 1.17.2: fade the per-area lift out when the whole scene is essentially black (its full-lift point m_dpHi
+				// is itself at the near-black noise floor), so near-black grain / dither isn't amplified into moving static.
+				// From the F11 logs the collapse sits at hi <= 1.4% signal while real dark scenes start at hi >= 4.1%, so
+				// fade dpGain -> 1 (no lift) over 1.5%..4.0% of signal (m_dpHi is 2.4*log2(signal): -14.5414..-11.1453).
+				// The clamp at the lift (main shader) pulls the AI detail down with it. m_dpHi is averaged over the shot,
+				// so the fade is smooth, no new flicker.
+				const float u = std::clamp((m_dpHi + 14.5414f) / 3.3961f, 0.0f, 1.0f);
+				cb.dpGain = 1.0f + (cb.dpGain - 1.0f) * (u * u * (3.0f - 2.0f * u));
+			}
 			if (m_dpRoll) cb.dpRollOn = 1.0f;
 		}
 		if (m_shpOn && !bypass) {   // with the laser at full too
