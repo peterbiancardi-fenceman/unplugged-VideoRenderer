@@ -353,10 +353,16 @@ void BuildMLFeatures(const uint16_t* luma16, const int rowPitch, float features[
 		// Left in place, at zero, so the mechanism is here if it becomes a setting
 		// the operator sets deliberately for their own player.
 		constexpr float kSubtitleBand = 0.0f;            // bottom fraction of the picture
-		const int y0 = top_bars;
-		const int contentEnd = h - bottom_bars;          // exclusive
+		// 1.18.0 (a player crash at this loop's row read, right after black): an all-black frame counts as bars from top to
+		// bottom (top_bars = bottom_bars = h), so y0 was h and the loop read one row past the picture; where that row lay on memory
+		// that wasn't there, the player crashed. Such a frame is measured whole, and the rows stay inside it.
+		int y0 = top_bars;
+		int contentEnd = h - bottom_bars;                // exclusive
+		if (y0 >= contentEnd) { y0 = 0; contentEnd = h; }
+		if (y0 < 0) y0 = 0;
+		if (contentEnd > h) contentEnd = h;
 		const int contentRows = contentEnd - y0;
-		const int y1 = std::max(y0 + 1, contentEnd - (int)(contentRows * kSubtitleBand));
+		const int y1 = std::min(contentEnd, std::max(y0 + 1, contentEnd - (int)(contentRows * kSubtitleBand)));
 		int anchorCount = 0;
 		for (int y = y0; y < y1; y++) {
 			const float* row = &tv[(size_t)y * w];

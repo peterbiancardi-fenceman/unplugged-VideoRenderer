@@ -888,6 +888,9 @@ void CDX11VideoProcessor::ReleaseDevice()
 	for (auto& t : m_ClipGuardDelay) t.Release();
 	m_ClipGuardDelayN = 0;
 	m_ClipGuardDelayRing = 0;
+	for (auto& t : m_mlq) t.Release();   // 1.18.0
+	m_mlqRing = m_mlqN = m_mlqPos = m_mlqOut = m_mlqUsed = 0;
+	m_mlqLastT = INVALID_TIME;
 	m_ClipGuardOut.Release();
 	m_StatsBackground.InvalidateDeviceObjects();
 	m_ClipGuardRect.InvalidateDeviceObjects();
@@ -3618,9 +3621,11 @@ void CDX11VideoProcessor::ExtractMLFeatures()
 			if (m_MLRingN < 3) return;   // nothing two frames old yet
 			stag = m_MLStagingRing[m_MLRingW];   // the oldest: copied two frames ago
 			if (FAILED(m_pDeviceContext->Map(stag, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mr))) return;   // not ready: keep the last
+			m_mlFeatLag = 4;   // 1.18.0: these numbers are of the frame 4 before the one they grade
 		}
 	}
 	if (stag == m_MLStaging) {
+		m_mlFeatLag = 2;   // 1.18.0: of the frame 2 before the one they grade (this frame is drawn after this read)
 		m_MLRingN = 0;
 		m_pDeviceContext->CopyResource(m_MLStaging, m_MLDownsample);
 		if (FAILED(m_pDeviceContext->Map(m_MLStaging, 0, D3D11_MAP_READ, 0, &mr))) {
@@ -9751,22 +9756,27 @@ void CDX11VideoProcessor::DbleCollect()
 		float d2T = DpFloor(), d2A = 0.0f;
 		{
 			const float F = DpFloor(), G = m_sigGamma;
+			// 1.18.0: Stay dark. 0 Off: as before (below); 1 Mild: the rule alone; 2 Strong: the rule alone, a bright area counted
+			// 3x smaller; 3 Max: 10x smaller. The rise time keeps the real area (d2A).
+			const int sd = DpStayDark();
+			const float aDiv = sd == 2 ? 3.0f : sd == 3 ? 10.0f : 1.0f;
 			UINT cum = 0;
 			for (int bb = 255; bb >= 0; bb--) {
 				cum += h[bb];
 				const float lin = std::pow((float)bb / 255.0f, G);
 				if (lin <= F) break;
 				const float A = (float)cum / 518400.0f;
+				const float As = A / aDiv;
 				float s;
-				if (A < 0.0005f) s = 0.0f;
-				else if (A < 0.001f) s = 0.775f * std::log(A / 0.0005f) / std::log(2.0f);
-				else if (A < 0.01f) s = 0.775f + 0.225f * std::log10(A / 0.001f);
+				if (As < 0.0005f) s = 0.0f;
+				else if (As < 0.001f) s = 0.775f * std::log(As / 0.0005f) / std::log(2.0f);
+				else if (As < 0.01f) s = 0.775f + 0.225f * std::log10(As / 0.001f);
 				else s = 1.0f;
 				const float cc = F + (lin - F) * s;
 				if (cc > d2T) { d2T = cc; d2A = A; }
 			}
-			// halfway between that and the light the brightest 0.05% needs (b, above)
-			d2T = 0.5f * (d2T + std::max(F, std::pow((float)b / 255.0f, G)));
+			// halfway between that and the light the brightest 0.05% needs (b, above); Stay dark Off only
+			if (sd == 0) d2T = 0.5f * (d2T + std::max(F, std::pow((float)b / 255.0f, G)));
 		}
 		float pkTrue = 0.0f;
 		memcpy(&pkTrue, &h[257], sizeof(float));
@@ -9846,7 +9856,7 @@ int CDX11VideoProcessor::DpNewShot(long long g)   // 1 = frame g starts a shot, 
 {
 	const DpFrame& f = m_dpF[(size_t)(g & 63)];
 	const DpFrame& b = m_dpF[(size_t)((g - 1) & 63)];
-	if (f.fresh || (b.key == g - 1 && b.noPic && !f.noPic)) return 1;
+	if (f.key == g && (f.fresh || (b.key == g - 1 && b.noPic && !f.noPic))) return 1;   // 1.18.0: only when the slot is frame g (the faces look further ahead than is measured)
 	const int c = DlChange(g);
 	return c == 1 ? 1 : c < 0 ? -1 : 0;
 }
@@ -9904,15 +9914,15 @@ void CDX11VideoProcessor::DpLevels()
 				m_dpFall = false;
 				if (dur <= dt) m_dpLag = 0.0f; else m_dpLagRate = std::max(m_dpLagRate, m_dpLag / dur);
 			}
-			float up = std::max(0.0f, q.t - m_dpAim), hi = q.t, g = 1.0f, least = q.t;
+			float up = std::max(0.0f, q.t - m_dpAim), hi = q.t, g = 1.0f, least = q.t; bool soft = false;   // 1.18.0: soft = past a shot change (it flows)
 			for (int j = 1; j <= kDpLead; j++) {
 				const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
-				if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break;   // a new shot, or not known yet
+				if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break; if (DlChange(k + j) == 3) soft = true;   // a new shot, or not known yet   // 1.18.0
 				m_dpSeen = k + j;
 				if (k + j <= m_dpStartTo) low = std::max(low, f.t);
 				g *= kDpStep;
 				least = std::max(least, f.t / g);   // the least it must have now to be there in j frames at kDpStep a frame
-				if (DpRiseTime(f.a) < (float)j * dt) continue;
+				if (!soft && DpRiseTime(f.a) < (float)j * dt) continue;   // 1.18.0: past a shot change the rise is spread over the look-ahead (small steps), whatever the area
 				hi = std::max(hi, f.t);
 				up = std::max(up, (f.t - m_dpAim) / (float)(j + 1));
 			}
@@ -10423,7 +10433,7 @@ int CDX11VideoProcessor::DlChange(long long g)
 		for (long long j = g - 3; j <= g + 3; j++) if (j != g && got(j) && got(j - 1)) around = std::max(around, rel(m_dl[(size_t)(j & 63)], m_dl[(size_t)((j - 1) & 63)], c));
 		cut = r1 > 1.5 * around && (cut || (r1 > 0.12 && r2 > 0.12 && c1 < 0.7 && c2 < 0.7));
 	}
-	return a.chg = cut ? 1 : (b1 > 0.02 ? 2 : 0);
+	return a.chg = cut ? 3 : (b1 > 0.02 ? 2 : 0);   // 1.18.0: a change of shot is 3, a shot change that flows; nothing in EBL+ takes it as a cut (1). A start, a seek and the first picture after black still are new (DpNewShot)
 }
 
 // The shown frame's areas (bound to t3 for the picture pass) and range, averaged with the frames around it in the same shot:
@@ -10438,8 +10448,8 @@ bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
 	for (long long g = s - 4; g <= s + 4 && !mv; g++) mv = g >= 0 && DlChange(g) == 2;
 	const long long rb = mv ? 4 : 11, ra = mv ? 4 : 12;
 	long long a = s, b = s;
-	while (a > s - rb && DlChange(a) != 1 && have(a - 1)) a--;
-	while (b < s + ra && have(b + 1) && DlChange(b + 1) >= 0 && DlChange(b + 1) != 1) b++;
+	while (a > s - rb && DpNewShot(a) != 1 && have(a - 1)) a--;   // 1.18.0: only a start, a seek or after black stops it (shot changes flow)
+	while (b < s + ra && have(b + 1) && DpNewShot(b + 1) == 0) b++;   // 1.18.0
 	struct { UINT sl[24]; float w[24]; UINT n[4]; } cb = {};
 	float sum = 0.0f;
 	UINT n = 0;
@@ -10713,11 +10723,11 @@ bool CDX11VideoProcessor::AiMap(const Tex2D_t* show, long long s, const CRect& r
 {
 	if (!AiWant() || !m_aiOk || !show || !show->pShaderResource || rect.Width() <= 0 || rect.Height() <= 0) return false;
 	// its shot, as far as it is known: all of the look-ahead, and up to 60 frames back
-	for (long long g = s; g > s - 4; g--) if (DlChange(g) == 1) { m_ai.Cut(g); break; }
+	for (long long g = s; g > s - 4; g--) if (DpNewShot(g) == 1) { m_ai.Cut(g); break; }   // 1.18.0: faces and people too: only a start, a seek or after black
 	long long b = s, a = s;
 	bool aCut = false, bCut = false;
-	while (b < s + 60) { const int ch = DlChange(b + 1); if (ch < 0) break; if (ch == 1) { bCut = true; break; } b++; }
-	while (a > s - 14) { const int ch = DlChange(a); if (ch == 1) { aCut = true; break; } if (ch < 0) break; a--; }
+	while (b < s + 60) { const int ch = DpNewShot(b + 1); if (ch < 0) break; if (ch == 1) { bCut = true; break; } b++; }   // 1.18.0
+	while (a > s - 14) { const int ch = DpNewShot(a); if (ch == 1) { aCut = true; break; } if (ch < 0) break; a--; }   // 1.18.0
 	if (!aCut) a = std::max(0LL, s - 60);   // further back than the cuts are known: CAiFaces knows the shot's first frame (Cut)
 	CAiFaces::Out f[8];
 	const int n = m_ai.At(s, a, b, aCut, bCut, f, 8);
@@ -12065,6 +12075,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 {
 	HRESULT hr = S_OK;
 	m_bDitherUsed = false;
+	m_mlqUsed = 0;   // 1.18.0: set by the ML grade's wait when a frame is held there
 	int rotation = m_iRotation;
 
 	CRect rSrc = srcRect;
@@ -12271,6 +12282,51 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		}
 
 		if (m_bMLActive && m_pPSMLGamma && m_pMLParams) {
+			// 1.18.0: the grade's values were set at the top of Render from a measurement 2 frames old (4 with
+			// the RIFE read-back ring), so every frame was graded with an earlier frame's numbers, and at a cut the new shot's first
+			// 2 (4) frames got the old shot's lift (Thor: Love and Thunder 0:57:09: 4 frames 37.4 then 28.7). Each frame now waits here
+			// until its own measurement is the one the values come from, and is graded with it. Nothing is done at cuts: every frame,
+			// always. The tone curve (before this) is not touched. The sound, subtitles and RIFE's motion check get the frames held
+			// (m_mlqUsed, in the look-ahead below). Not for double-rate deinterlacing (two pictures a frame).
+			{
+				// only where the look-ahead below runs and counts it (ClipGuard ready, not an HDR output / raw passthrough), so the hold always includes it
+				const bool qBypass = m_currentSwapChainColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || m_bHDRPassthroughRaw;
+				const UINT L = (!m_bDoubleFrames && !qBypass && m_ClipGuard.Ready() && m_mlFeatLag >= 1 && m_mlFeatLag <= 4) ? m_mlFeatLag : 0;
+				if (L > 0 && pTex && pTex->pTexture) {
+					const D3D11_TEXTURE2D_DESC& qd = pTex->desc;
+					const REFERENCE_TIME qdur = m_rtAvgTimePerFrame;
+					const bool same = m_mlqN > 0 && m_rtStart == m_mlqLastT;   // the same frame drawn again (paused): the same one shown
+					const bool follows = m_mlqN > 0 && m_mlqLastT != INVALID_TIME && qdur > 0 && std::abs(m_rtStart - m_mlqLastT - qdur) < qdur / 2;
+					if (L + 1 != m_mlqRing || (!same && !follows)) { m_mlqN = 0; m_mlqPos = 0; m_mlqRing = L + 1; }   // start, seek, skip, RIFE on / off
+					bool qok = true;
+					for (UINT i = 0; i < m_mlqRing; i++) {
+						Tex2D_t& t = m_mlq[i];
+						if (t.desc.Width != qd.Width || t.desc.Height != qd.Height || t.desc.Format != qd.Format) {
+							m_mlqN = 0; m_mlqPos = 0;
+							if (FAILED(t.Create(m_pDevice, qd.Format, qd.Width, qd.Height, Tex2D_DefaultShader))) qok = false;
+						}
+					}
+					if (qok && !same) {
+						m_pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+						m_pDeviceContext->CopyResource(m_mlq[m_mlqPos].pTexture, pTex->pTexture);
+						const UINT have = std::min(m_mlqN + 1, m_mlqRing);
+						// the frame L before this one; until that many are kept, the first one kept (held, as the look-ahead does at a start)
+						m_mlqOut = (m_mlqPos + m_mlqRing - (have - 1)) % m_mlqRing;
+						m_mlqPos = (m_mlqPos + 1) % m_mlqRing;
+						m_mlqN = have;
+						m_mlqLastT = m_rtStart;
+					}
+					if (qok && m_mlqN > 0 && m_mlq[m_mlqOut].pTexture) {
+						pTex = &m_mlq[m_mlqOut];   // the grade below reads this frame (StepSetting makes it the input)
+						m_mlqUsed = L;
+					}
+				}
+				else if (m_mlqRing) {
+					for (auto& t : m_mlq) t.Release();
+					m_mlqRing = m_mlqN = m_mlqPos = m_mlqOut = 0;
+					m_mlqLastT = INVALID_TIME;
+				}
+			}
 			// Zion ML grade â€” hook order matches libplacebo: shadow -> highlight -> gamma
 			// MLDebugPassthrough: bind the proven copy shader to all three steps
 			// to bisect "bad ML shader math" vs "broken step plumbing".
@@ -12684,7 +12740,8 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			const UINT laT = laHold;   // all the frames the picture is held back
 			const UINT laPre = laT - laCg;                              // of them, before ClipGuard's own look-ahead
 			m_laserT = (int)laT;
-			m_holdMs = (!bBypass && laT > 0 && m_rtAvgTimePerFrame > 0) ? (int)llround((double)laT * (double)m_rtAvgTimePerFrame / 10000.0) : 0;   // 2.167.0: for the sound
+			m_holdMs = (!bBypass && laT + m_mlqUsed > 0 && m_rtAvgTimePerFrame > 0) ? (int)llround((double)(laT + m_mlqUsed) * (double)m_rtAvgTimePerFrame / 10000.0) : 0;   // 2.167.0: for the sound   // 1.18.0: + the frames waiting for their ML measurement
+			const REFERENCE_TIME mlqT = (REFERENCE_TIME)m_mlqUsed * m_rtAvgTimePerFrame;   // 1.18.0: the newest frame here is this much older than m_rtStart
 			bool cgMeasured = false;
 			if (laPre == 0) { cgMeasure(pInputTexture); cgMeasured = true; }
 
@@ -12731,7 +12788,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 						cgMeasured = true;
 					}
 					// 1.7.0: RIFE when moving: the new frame's motion, measured as it comes in
-					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart);
+					if (!second && m_view.magic == 0x56574543 && m_view.rife >= 1 && m_view.rifeMove >= 1 && !LatencyLive()) RifeMotionMeasure(pInputTexture, m_rtStart - mlqT);   // 1.18.0: its own time
 					// 2.164.0: laser off on black: the new frame's brightest patch, measured as it comes in
 					if (!second && m_view.magic == 0x56574543 && (CapOld() ? m_view.laserVp == 1 : m_view.laserMode >= 1)) LaserMeasure(pInputTexture, seqNew);   // 1.9.0: + Video Processor
 					if (!second && m_carry) ShpKeep(seqNew);
@@ -12773,6 +12830,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 					m_laserShownSeq = m_cgSeq;
 				}
 			}
+			m_rtClipGuardShownDelay += mlqT;   // 1.18.0: the frame on screen is also behind by the frames the ML grade's wait holds (subtitles, RIFE)
 			if (!cgMeasured) cgMeasure(pInputTexture);   // 2.166.0: the ring not filled yet, or not in use
 
 			// the LUT was changed while this frame was held: its signal to the gamma the new one reads (the same light)

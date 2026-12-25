@@ -348,6 +348,12 @@ private:
 	CComPtr<ID3D11Texture2D> m_MLStaging;      // CPU-readable copy
 	CComPtr<ID3D11Texture2D> m_MLStagingRing[3];   // 2.141.5: with RIFE, read-backs two frames old (never waiting)
 	unsigned m_MLRingW = 0, m_MLRingN = 0;
+	// 1.18.0: the measurement the ML grade has is this many frames old (2: read before this frame is drawn, of the one before;
+	// 4 with the RIFE read-back ring). Each frame waits that long in m_mlq before the grade, so it is graded with its OWN numbers.
+	UINT m_mlFeatLag = 2;
+	Tex2D_t  m_mlq[5];   // 1.18.0: the frames waiting for their own measurement (up to 4 + the new one)
+	UINT     m_mlqRing = 0, m_mlqN = 0, m_mlqPos = 0, m_mlqOut = 0, m_mlqUsed = 0;   // slots in use, kept, next write, last shown slot, frames held this frame
+	REFERENCE_TIME m_mlqLastT = INVALID_TIME;   // the newest kept frame's time (a jump = seek or skip: started again)
 	CComPtr<ID3D11PixelShader> m_pPSMLDownsample;
 
 	// DELIVERED-frame instrument (debug-gated, see BuildRenderedLumaStats). The
@@ -1000,7 +1006,8 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; };
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect)
+	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620, "ViewShared: the player writes dpProj at 616, dpDark at 620");   // 1.18.0
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1121,6 +1128,7 @@ private:
 	int m_dpQuick = 0;
 	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
 	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 12 ? d : 8); }   // Deepest dimming, for the frames measured from now on
+	int DpStayDark() const { const int s = m_view.magic == 0x56574543 ? m_view.dpDark : 0; return s >= 0 && s <= 3 ? s : 0; }   // 1.18.0: Stay dark 0 Off, 1 Mild, 2 Strong, 3 Max (an older player: 0)
 	struct DpFrame { long long key = LLONG_MIN; float t = 1.0f, a = 0.0f; bool fresh = false, noPic = false; };
 	DpFrame m_dpF[64];
 	long long m_dpKey[64] = {}, m_dpProc = LLONG_MIN, m_dpSeen = LLONG_MIN;
