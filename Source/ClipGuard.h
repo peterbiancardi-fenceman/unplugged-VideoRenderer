@@ -287,7 +287,8 @@ cbuffer ClipGuardMain : register(b0)
 	float DpRollOn;        // 1 = the roll-off goes by dpRoll (the shot's own levels)
 	float ShpOn;           // 1 = shape given back in the bright areas (shpMap)
 	float ShpPeak;         // the shot's peak
-	float ShpPad0, ShpPad1, ShpPad2;
+	float DpFlat;          // 1.19.0: Smooth deep scenes: the dark areas' share of the lift per area s -> s + (1 - s) x DpFlat (0 = none)
+	float ShpPad1, ShpPad2;
 };
 
 struct PS_INPUT
@@ -556,7 +557,8 @@ float4 main(PS_INPUT input) : SV_Target
 				if (DpArea > 1.5) { const uint v = dpAi[q.y * 960 + q.x]; ai += wt * float2(f16tof32(v & 0xffff), f16tof32(v >> 16)); }
 			}
 		const float area = AB.x * max(lY, DpLo) + AB.y;
-		const float share = saturate((area - DpLo) / max(DpHi - DpLo, 0.5));
+		const float share0 = saturate((area - DpLo) / max(DpHi - DpLo, 0.5));
+		const float share = share0 + (1.0 - share0) * DpFlat;   // 1.19.0: Smooth deep scenes (0 = as before)
 		// 2.244.21: AI per area: a face gets all of the lift; dark areas' detail is made stronger (never more than all of the lift)
 		lift = DpArea > 1.5 ? clamp(pow(lift, lerp(share, 1.0, saturate(ai.y))) * exp2(ai.x), min(1.0, lift), lift) : pow(lift, share);
 		gCeil = 1.0 / lift; gKnee = RampKnee / max(RampCeil, 1e-4) * gCeil;   // 1.16.2: the frame's knee share (was 0.75)
@@ -637,7 +639,7 @@ struct ClipGuardMainCB
 	float spotPixel, spotRad, rampCeil, rampKnee;
 	float rampPeak, rampKeep, dpGain, dpArea;   // EBL+'s lift
 	float dpLo, dpHi, dpRollOn, shpOn;
-	float shpPeak, shpPad0, shpPad1, shpPad2;
+	float shpPeak, dpFlat, shpPad1, shpPad2;   // 1.19.0: dpFlat (was shpPad0)
 };
 static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 336, "DBLE cbuffer size");
 
@@ -1284,6 +1286,8 @@ public:
 	// squeezed by the model outside the Titan modes.
 	bool m_ebl = false;
 	void SetEbl(bool on) { m_ebl = on; }
+	void SetSubIgnore(bool on) { m_subIgnore = on; }   // 1.19.0: Ignore subtitles
+	bool m_subIgnore = false;
 	bool Ebl() const { return m_ebl; }
 	bool DecideMode() const { return m_s.projector == 1 || m_ebl; }
 	bool DbleCutActive() const { return m_dcSet && m_s.enabled && DecideMode() && Lead() >= 1 && !m_outputPQ; }
@@ -1324,6 +1328,7 @@ public:
 	void SetDpLift(bool lift, float C, float P, float K = 0.75f) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.25f); m_dpK = std::clamp(K, 0.75f, 0.95f); }
 	// the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
 	bool m_dpArea = false, m_dpAi = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;   // m_dpAi 1.16.2: AI per area (its map is bound to t4)
+	float m_dpFlat = 0.0f;   // 1.19.0: Smooth deep scenes (CDX11VideoProcessor::DpFlat), with the lift per area only
 	bool m_shpOn = false; float m_shpPeak = 1.0f;   // shape given back in the bright areas (its map is bound to t6)
 	bool m_dpRoll = false;   // the roll-off goes by the shot's table (bound to t5)
 	void SetDpArea(bool on, float lo, float hi, bool ai = false) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; }
@@ -1877,7 +1882,7 @@ public:
 			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 1.16.2: the knee m_dpK of C (was 75%)
 			cb.dpGain = 1.0f / m_dpC;
 			if (m_dpArea) {
-				cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi;
+				cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; cb.dpFlat = m_dpFlat;   // 1.19.0
 				// 1.17.2: fade the per-area lift out when the whole scene is essentially black (its full-lift point m_dpHi
 				// is itself at the near-black noise floor), so near-black grain / dither isn't amplified into moving static.
 				// From the F11 logs the collapse sits at hi <= 1.4% signal while real dark scenes start at hi >= 4.1%, so
@@ -2771,8 +2776,17 @@ private:
 			}
 			return nm;
 		};
+		// 1.19.0: Ignore subtitles: DBLE's level (nearPeak, whiteArea) leaves out the bars and the bottom 14% of the picture, the same part
+		// as the renderer's own measure; those cells count as black. Nothing else here changes.
+		int ky0 = -1000000, ky1 = 1000000;   // all rows (Ignore subtitles off)
+		if (m_subIgnore) {
+			const bool sb = StableBarsValid();
+			const int a = sb ? m_stickY0 : y0, b = sb ? m_stickY1 : y1;
+			ky0 = a; ky1 = a + (int)((float)(b - a + 1) * 0.86f) - 1;
+		}
 		if (y0 <= y1 && x0 <= x1) {
 			for (int y = y0; y <= y1; y++) {
+				const bool keepRow = y >= ky0 && y <= ky1;
 				for (int x = x0; x <= x1; x++) {
 					sum += cell(x, y, 0);
 					textSamples += cell(x, y, 2);
@@ -2780,8 +2794,10 @@ private:
 					const float peak = cell(x, y, 1);
 					if (peak >= 0.995f) clipped++;
 					framePeak = std::max(framePeak, peak);
-					nearPeak[std::clamp((int)(peak * 255.0f + 0.5f), 0, 255)] += flatN(x, y) / 64.0f;
-					if (peak >= kDbleWhiteMin && warmN(x, y) <= kDbleWhiteWarm) whiteArea += flatN(x, y) / 64.0f;
+					if (keepRow) {
+						nearPeak[std::clamp((int)(peak * 255.0f + 0.5f), 0, 255)] += flatN(x, y) / 64.0f;
+						if (peak >= kDbleWhiteMin && warmN(x, y) <= kDbleWhiteWarm) whiteArea += flatN(x, y) / 64.0f;
+					}
 					n++;
 				}
 			}

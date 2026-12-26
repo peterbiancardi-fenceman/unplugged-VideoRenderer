@@ -8183,6 +8183,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	m_ClipGuard.SetDbleCut(m_view.magic == 0x56574543 && (m_view.dbleCut == 1 || m_view.dbleCut == 2) && !CapOld(), m_view.dbleLead, m_view.dbleBack);   // 1.11.0: DBLE off at cuts (files only)
 	m_ClipGuard.SetDbleDark(m_view.magic == 0x56574543 && m_view.dbleDark > 0 && !CapOld(), m_view.dbleDark % 1000);   // 1.12.0: DBLE only in dark scenes (files only)
 	m_ClipGuard.SetEbl(m_view.magic == 0x56574543 && (m_view.dbleCut == 2 || m_view.dbleDark >= 1000));   // 1.15.0: the Valerion's EBL (dbleCut 2, dbleDark 1000 + level)
+	m_ClipGuard.SetSubIgnore(SubIgnore());   // 1.19.0: Ignore subtitles
 	ApplyAnamorphic();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_view.lens100 > 101 ? m_srcRectAna : m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -9686,20 +9687,22 @@ static const char kDblHist[] = R"(
 Texture2D<float4> src : register(t0);
 SamplerState smp : register(s0);
 RWByteAddressBuffer o : register(u0);
-cbuffer cb : register(b0) { float4 Act; };
+cbuffer cb : register(b0) { float4 Act; float4 Keep; };   // 1.19.0: Keep: the part counted for the level, the white rules and the true brightest pixel (Ignore subtitles: without the bars and the bottom 14%)
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
 	if (id.x >= 960 || id.y >= 540) return;
 	const float2 px = 1.0 / float2(960.0, 540.0);
 	const float2 uv = (float2(id.xy) + 0.5) * px;
+	uint was;
+	// 1.19.0: Ignore subtitles: a patch left out counts as black (the picture's size stays the same for the area rules)
+	if (!(uv.x >= Keep.x && uv.x < Keep.z && uv.y >= Keep.y && uv.y < Keep.w)) { o.InterlockedAdd(0, 1u, was); return; }
 	float3 c = src.SampleLevel(smp, uv + px * float2(-0.25, -0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, -0.25), 0).rgb
 		+ src.SampleLevel(smp, uv + px * float2(-0.25, 0.25), 0).rgb + src.SampleLevel(smp, uv + px * float2(0.25, 0.25), 0).rgb;
 	const float over = max(c.r, max(c.g, c.b)) * 0.25;
 	c = saturate(c * 0.25);
 	const float m = max(c.r, max(c.g, c.b));
 	const uint b = min((uint)(m * 255.0 + 0.5), 255u);
-	uint was;
 	if (over > 1.0) o.InterlockedAdd((1666 + min((uint)(over * 255.0 - 254.5), 63u)) * 4, 1u, was);
 	o.InterlockedAdd(b * 4, 1u, was);
 	if (m >= 250.0 / 255.0 && (c.r - c.b) <= 0.1 * c.r) o.InterlockedAdd(1024, 1u, was);
@@ -10485,7 +10488,7 @@ bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
 // full laser against those at this laser and lift, with the projector's black in both. Pure black stays black, differences under about
 // 0.12 stop (grain) are left alone, and nothing gets more than all of the lift.
 static const char kAiCommon[] = R"(
-cbuffer c : register(b0) { float4 P; uint4 Q; float4 S; float4 T; float4 box[8]; float4 wt[2]; };
+cbuffer c : register(b0) { float4 P; uint4 Q; float4 S; float4 T; float4 box[8]; float4 wt[2]; float4 U; };   // 1.19.0: U.x Smooth deep scenes (DpFlat)
 // P: the darkest real content, the picture's width, height, average light; Q: left, top, faces, column pass; S: laser share, gamma, white nits, black nits; T: the small picture's width, height
 )";
 static const char kAiIn[] = R"(
@@ -10571,7 +10574,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	const float face = Q.z > 0 || T.w > 0.0 ? saturate(m.z * lc + m.w) : 0.0;
 	const uint u = ar[i];
 	const float area = f16tof32(u & 0xffff) * lc + f16tof32(u >> 16);
-	const float f = lerp(saturate((area - P.x) / max(P.w - P.x, 0.5)), 1.0, face);
+	const float f0 = saturate((area - P.x) / max(P.w - P.x, 0.5)), f = lerp(f0 + (1.0 - f0) * U.x, 1.0, face);   // 1.19.0: Smooth deep scenes
 	const float eF = min(exp2(base), 1.0), eD = S.x * eF * pow(S.x, -f);   // the area's light in the film, and as shown
 	const float k = clamp(see(eF, S.w) / max(see(eD, S.w * S.x), 1e-7) - 1.0, 0.0, 3.0);
 	float d = lc - base;
@@ -10598,7 +10601,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	o[id.y * 480 + id.x] = q.r | (q.g << 10) | (q.b << 20);
 }
 )";
-struct AiCB { float p[4]; UINT q[4]; float s[4], t[4], box[8][4], w[8]; };
+struct AiCB { float p[4]; UINT q[4]; float s[4], t[4], box[8][4], w[8]; float u[4]; };   // 1.19.0: u[0] Smooth deep scenes' share of the lift the dark areas get (DpFlat)
 
 bool CDX11VideoProcessor::AiSetup()
 {
@@ -10735,6 +10738,7 @@ bool CDX11VideoProcessor::AiMap(const Tex2D_t* show, long long s, const CRect& r
 	c.p[0] = lo; c.p[1] = (float)rect.Width(); c.p[2] = (float)rect.Height(); c.p[3] = hi;
 	c.q[0] = (UINT)std::max(0L, (long)rect.left); c.q[1] = (UINT)std::max(0L, (long)rect.top); c.q[2] = (UINT)n;
 	c.t[2] = DpEdge(m_dl[(size_t)(s & 63)].hi - m_dl[(size_t)(s & 63)].lo);
+	c.u[0] = DpFlat();   // 1.19.0
 	c.s[0] = m_dpShownShare; c.s[1] = m_sigGamma; c.s[2] = std::max((float)m_iSDRDisplayNits, 1.0f); c.s[3] = std::max(m_fHdrDisplayMinNits, 0.0f);
 	for (int i = 0; i < n; i++) { c.box[i][0] = f[i].cx; c.box[i][1] = f[i].cy; c.box[i][2] = f[i].rx; c.box[i][3] = f[i].ry; c.w[i] = f[i].w; }
 	// the whole person gets half of what a face gets
@@ -10988,7 +10992,7 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key, const CR
 			smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
 			smd.MaxLOD = D3D11_FLOAT32_MAX;
 			ok = ok && SUCCEEDED(m_pDevice->CreateSamplerState(&smd, &m_dblSmp));
-			D3D11_BUFFER_DESC cbd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+			D3D11_BUFFER_DESC cbd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };   // 1.19.0: + Keep
 			ok = ok && SUCCEEDED(m_pDevice->CreateBuffer(&cbd, nullptr, &m_dblCB));
 		}
 		m_dbOk = ok;
@@ -11020,13 +11024,17 @@ void CDX11VideoProcessor::DbleMeasure(const Tex2D_t* in, long long key, const CR
 	ID3D11UnorderedAccessView* uav[1] = { m_dblUav };
 	ID3D11SamplerState* smp[1] = { m_dblSmp };
 	{	// EBL+'s lift per area: the picture between its bars, without the bottom 14% (subtitles)
-		float act[4] = {};
+		float act[8] = { 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, -1.0f, 2.0f, 2.0f };   // [4..7] Keep: everything (Ignore subtitles off)
+		const float W = (float)in->desc.Width, H = (float)in->desc.Height, rh = (float)rect.Height();
+		const bool bars = m_ClipGuard.StableBarsValid();
+		const float t = bars ? std::clamp(m_ClipGuard.StableTopBarFrac(), 0.0f, 0.45f) : 0.0f, bb = bars ? std::clamp(m_ClipGuard.StableBottomBarFrac(), 0.0f, 0.45f) : 0.0f;
 		if (m_dpOn) {
-			const float W = (float)in->desc.Width, H = (float)in->desc.Height, rh = (float)rect.Height();
-			const bool bars = m_ClipGuard.StableBarsValid();
-			const float t = bars ? std::clamp(m_ClipGuard.StableTopBarFrac(), 0.0f, 0.45f) : 0.0f, bb = bars ? std::clamp(m_ClipGuard.StableBottomBarFrac(), 0.0f, 0.45f) : 0.0f;
 			act[0] = rect.left / W; act[2] = rect.right / W;
 			act[1] = (rect.top + t * rh) / H; act[3] = (rect.top + t * rh + (1.0f - t - bb) * rh * 0.86f) / H;
+		}
+		if (SubIgnore()) {   // 1.19.0: Ignore subtitles: the same part as the lift per area's
+			act[4] = rect.left / W; act[6] = rect.right / W;
+			act[5] = (rect.top + t * rh) / H; act[7] = (rect.top + t * rh + (1.0f - t - bb) * rh * 0.86f) / H;
 		}
 		m_pDeviceContext->UpdateSubresource(m_dblCB, 0, nullptr, act, 0, 0);
 		ID3D11Buffer* cbs[1] = { m_dblCB };
@@ -12898,6 +12906,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				const bool area = DlMap(k, lo, hi);
 				const bool ai = area && AiMap(pShow, k, rect, lo, hi);   // 1.16.2
 				m_ClipGuard.SetDpArea(area, lo, hi, ai);
+				m_ClipGuard.m_dpFlat = area ? DpFlat() : 0.0f;   // 1.19.0: Smooth deep scenes
 				m_ClipGuard.m_shpOn = m_carry && k >= 0 && r.key == k && ShpMap(pShow, rect, k);
 				m_ClipGuard.m_shpPeak = pShot;
 				if (m_dpShownShare < 0.999f && (area != m_dlShown || ai != m_aiShown)) {

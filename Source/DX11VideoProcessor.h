@@ -1006,8 +1006,8 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect)
-	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620, "ViewShared: the player writes dpProj at 616, dpDark at 620");   // 1.18.0
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; int32_t dpSmooth, subIgn; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect); 1.19.0: dpSmooth = Smooth deep scenes 0 Off, 1 Mild, 2 Strong; subIgn = Ignore subtitles 0 Off, 1 On
+	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620 && offsetof(ViewShared, dpSmooth) == 624 && offsetof(ViewShared, subIgn) == 628, "ViewShared: the player writes dpProj at 616, dpDark at 620, dpSmooth at 624, subIgn at 628");   // 1.19.0
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1129,6 +1129,17 @@ private:
 	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
 	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 12 ? d : 8); }   // Deepest dimming, for the frames measured from now on
 	int DpStayDark() const { const int s = m_view.magic == 0x56574543 ? m_view.dpDark : 0; return s >= 0 && s <= 3 ? s : 0; }   // 1.18.0: Stay dark 0 Off, 1 Mild, 2 Strong, 3 Max (an older player: 0)
+	// 1.19.0: Smooth deep scenes. How far every area's lift share is pulled toward the full lift: s -> s + (1 - s) x F x t, F 0.5 Mild,
+	// 0.75 Strong, t 0 at 2x dimming (and less), 1 at 12x, on the dimming's log. 0 = as before (Off, an older player, no dimming)
+	float DpFlat() const
+	{
+		const int m = m_view.magic == 0x56574543 ? m_view.dpSmooth : 0;
+		const float F = m == 1 ? 0.5f : m == 2 ? 0.75f : 0.0f;
+		if (F <= 0.0f || m_dpShownShare >= 0.5f) return 0.0f;
+		return F * std::clamp(std::log2(0.5f / std::max(m_dpShownShare, 1e-4f)) / std::log2(6.0f), 0.0f, 1.0f);
+	}
+	// 1.19.0: Ignore subtitles: the dimming's measurements leave out the bars and the bottom 14% of the picture (laser off on black doesn't)
+	bool SubIgnore() const { return m_view.magic == 0x56574543 && m_view.subIgn == 1; }
 	struct DpFrame { long long key = LLONG_MIN; float t = 1.0f, a = 0.0f; bool fresh = false, noPic = false; };
 	DpFrame m_dpF[64];
 	long long m_dpKey[64] = {}, m_dpProc = LLONG_MIN, m_dpSeen = LLONG_MIN;
