@@ -410,8 +410,13 @@ float3 Ramp(float3 c)
 	const float m = Max3(c);
 	const float P = RampPeak;
 	const float k = gKnee;
-	if (DpRollOn > 0.5)
-		return P <= gCeil + (P > 1.0 ? 0.0 : 0.005) ? c : c * (RollShot(m, gCeil, P, RampCeil) / max(m, 1e-6));
+	if (DpRollOn > 0.5) {
+		// 1.19.1 (fix by greg1999, GitHub issue #2): RollShot changes nothing below its start (0.75 of the ceiling), so the pixel is
+		// returned as it is there. Dividing by max(m, 1e-6) turned a pixel below black in all three colours (16-bit float) bright.
+		if (P <= gCeil + (P > 1.0 ? 0.0 : 0.005) || m <= 0.75 * gCeil)
+			return c;
+		return c * (RollShot(m, gCeil, P, RampCeil) / m);
+	}
 	if (P <= gCeil + 0.005 || m <= k)
 		return c;
 	const float t = (m - k) / max(P - k, 1e-4);
