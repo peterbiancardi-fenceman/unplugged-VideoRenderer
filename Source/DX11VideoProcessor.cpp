@@ -7098,6 +7098,20 @@ void CDX11VideoProcessor::FrameLockStart()
 				const LONGLONG d = q.QuadPart - prev, p = m_flPeriod;
 				if (p == 0) { if (d > fq.QuadPart / 250 && d < fq.QuadPart / 20) m_flPeriod = d; }   // 4-50 ms
 				else if (d > p * 3 / 4 && d < p * 5 / 4) m_flPeriod = (p * 63 + d) / 64;           // a missed one is left out
+				else if (d > fq.QuadPart / 250 && d < fq.QuadPart / 20) {
+					// 1.19.2 (fix by greg1999, GitHub issue #2): a real change of refresh rate (60 -> 24 Hz) lies outside the window
+					// above for good, so the old rate stayed. Taken over only when Windows' own rate agrees with this interval and
+					// not with the old one (a single missed refresh is still left out). Windows gives whole Hz (23 for 23.976).
+					DXGI_OUTPUT_DESC desc = {};
+					DEVMODEW mode = {}; mode.dmSize = sizeof(mode);
+					if (SUCCEEDED(out->GetDesc(&desc)) && EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
+						const double selected = (double)mode.dmDisplayFrequency;
+						const double observed = (double)fq.QuadPart / (double)d;
+						const double previous = (double)fq.QuadPart / (double)p;
+						if (std::abs(observed - selected) < 1.1 && std::abs(previous - selected) > 2.0)
+							m_flPeriod = d;
+					}
+				}
 			}
 			prev = q.QuadPart;
 			m_flVb = q.QuadPart;
