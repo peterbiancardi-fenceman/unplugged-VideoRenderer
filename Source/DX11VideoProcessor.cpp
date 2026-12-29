@@ -528,6 +528,9 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 	m_bMLGammaModelLoaded     = m_MLGammaModel.Load(GetMLModelPath(L"xgb_gamma_model.plxgb").c_str());
 	m_bMLShadowModelLoaded    = m_MLShadowModel.Load(GetMLModelPath(L"xgb_shadow_recovery.plxgb").c_str());
 	m_bMLHighlightModelLoaded = m_MLHighlightModel.Load(GetMLModelPath(L"xgb_highlight_rolloff.plxgb").c_str());
+	// ClipGuard Media Player 1.20.0: the twelve Gen 2 files, from the same folder. Not there or not all loaded: Gen 1 stays in use whatever the
+	// player's row says (told once in laser.log when Gen 2 is asked for).
+	m_mlGen2.Load(GetMLModelPath(L""));
 	if (m_pMLDebugFile) {
 		fwprintf(m_pMLDebugFile, L"INIT_MODELS gamma=%s shadow=%s highlight=%s\n",
 			(m_bMLGammaModelLoaded ? L"ok" : L"missing"),
@@ -3010,6 +3013,16 @@ void CDX11VideoProcessor::SetMLParams()
 		}
 	}
 
+	// ClipGuard Media Player 1.20.0: the player's "Tone models" row. Gen 2: the three
+	// numbers below come from the Gen 2 models (MlGen2.h) in place of the Gen 1 ones; the same 88 values go in, the same limits, offsets and
+	// smoothing follow. Nothing else in the grade is changed. Its files not loaded: Gen 1, told once.
+	const bool mlGen2Asked = m_view.mlGen == 1;
+	const bool mlGen2 = mlGen2Asked && m_mlGen2.Ready();
+	if (mlGen2Asked && !mlGen2 && !m_mlGen2Told) {
+		m_mlGen2Told = true;
+		LaserLogLine("ML grade: Gen 2 is selected but its twelve model files did not load: Gen 1 stays in use");
+	}
+
 	if (m_iMLMode == ML_Manual) {
 		gamma   = (m_bMLToneCurveEnabled && m_bMLGammaEnabled) ? discard<float>(m_fMLGamma, 1.0f, 0.5f, 1.5f) : 1.0f;
 		shadow  = (m_bMLToneCurveEnabled && m_bMLShadowEnabled) ? discard<float>(m_fMLShadow, 0.0f, 0.0f, 0.4f) : 0.0f;
@@ -3018,7 +3031,7 @@ void CDX11VideoProcessor::SetMLParams()
 	else if (m_iMLMode == ML_Auto && m_bMLFeaturesReady && m_bMLGammaModelLoaded) {
 		float pred = 1.0f;
 		m_bMLGammaPredictOk = (m_bMLToneCurveEnabled && m_bMLGammaEnabled)
-			&& m_MLGammaModel.Predict(m_MLFeatures, ML_FEATURE_DIM, pred);
+			&& (mlGen2 ? m_mlGen2.Gamma(m_MLFeatures, pred) : m_MLGammaModel.Predict(m_MLFeatures, ML_FEATURE_DIM, pred));   // 1.20.0
 		if (m_bMLGammaPredictOk) {
 			m_MLGammaRawPred = pred;
 			pred = fminf(1.5f, fmaxf(0.5f, pred));
@@ -3093,7 +3106,7 @@ void CDX11VideoProcessor::SetMLParams()
 			m_MLGammaTopUpApplied = gammaTopUp;
 		}
 		float highlightPred = 0.0f;
-		if (m_bMLHighlightModelLoaded && m_MLHighlightModel.Predict(m_MLFeatures, ML_FEATURE_DIM, highlightPred)) {
+		if (m_bMLHighlightModelLoaded && (mlGen2 ? m_mlGen2.Highlight(m_MLFeatures, highlightPred) : m_MLHighlightModel.Predict(m_MLFeatures, ML_FEATURE_DIM, highlightPred))) {   // 1.20.0
 			highlightPred = fmaxf(-0.30f, fminf(0.40f, highlightPred));
 			// Highlight shoulder override (model-override, mirrors dehaze): a signed
 			// offset the user adds to the model's rolloff IN AUTO â€” the model keeps
@@ -3119,7 +3132,7 @@ void CDX11VideoProcessor::SetMLParams()
 	                           || m_bMLShadowEnabled;
 	if (bNeedShadowPred && m_bMLShadowModelLoaded && m_bMLFeaturesReady) {
 		float shadowPred = 0.0f;
-		if (m_MLShadowModel.Predict(m_MLFeatures, ML_FEATURE_DIM, shadowPred)) {
+		if (mlGen2 ? m_mlGen2.Shadow(m_MLFeatures, shadowPred) : m_MLShadowModel.Predict(m_MLFeatures, ML_FEATURE_DIM, shadowPred)) {   // 1.20.0
 			shadow = fmaxf(0.0f, fminf(0.5f, shadowPred));
 			// Shadow dehaze: 0..1 scale DOWN the model's shadow-toe lift. The model
 			// predicts a toe that lifts the dark end (x += toeÂ·xÂ·tÂ²) â€” at high values
@@ -3132,6 +3145,41 @@ void CDX11VideoProcessor::SetMLParams()
 		}
 	} else if (m_bMLShadowEnabled) {
 		m_MLShadowDehazeApplied = 0.0f;
+	}
+
+	// ClipGuard Media Player 1.20.0: once a second in laser.log while the grade runs in Auto: which models, and for gamma (after its smoothing), highlight
+	// and shadow (after the dehaze setting), as they go to the picture: the lowest, the highest and the biggest change from one frame to the
+	// next in that second, and how many cuts the renderer saw in it. To tell from the logs whether a number steps inside a shot.
+	if (m_iMLMode == ML_Auto && m_bMLFeaturesReady && m_bMLActive) {
+		const float mlV[3] = { gamma, rolloff, shadow };
+		const int mlGenNow = mlGen2 ? 2 : 1;
+		if (mlGenNow != m_mlStatGen) { m_mlStatN = 0; m_mlStatHasPrev = false; m_mlStatGen = mlGenNow; }   // switched: the change between the two sets is not a step
+		const ULONGLONG mlNow = GetTickCount64();
+		if (m_mlStatN == 0) {
+			m_mlStatAt = mlNow;
+			m_mlStatCuts = 0;
+			for (int i = 0; i < 3; i++) { m_mlStatMin[i] = m_mlStatMax[i] = mlV[i]; m_mlStatStep[i] = 0.0f; }
+		}
+		for (int i = 0; i < 3; i++) {
+			m_mlStatMin[i] = fminf(m_mlStatMin[i], mlV[i]);
+			m_mlStatMax[i] = fmaxf(m_mlStatMax[i], mlV[i]);
+			if (m_mlStatHasPrev) m_mlStatStep[i] = fmaxf(m_mlStatStep[i], fabsf(mlV[i] - m_mlStatPrev[i]));
+			m_mlStatPrev[i] = mlV[i];
+		}
+		m_mlStatHasPrev = true;
+		if (cutNow) m_mlStatCuts++;
+		m_mlStatN++;
+		if (mlNow - m_mlStatAt >= 1000) {
+			char t[300];
+			sprintf_s(t, "ML grade Gen %d: gamma %.3f-%.3f step %.3f, highlight %.3f-%.3f step %.3f, shadow %.3f-%.3f step %.3f, cuts %d, frames %d",
+				mlGenNow, m_mlStatMin[0], m_mlStatMax[0], m_mlStatStep[0], m_mlStatMin[1], m_mlStatMax[1], m_mlStatStep[1],
+				m_mlStatMin[2], m_mlStatMax[2], m_mlStatStep[2], m_mlStatCuts, m_mlStatN);
+			LaserLogLine(t);
+			m_mlStatN = 0;
+		}
+	} else {
+		m_mlStatN = 0;
+		m_mlStatHasPrev = false;
 	}
 
 	// Adaptive highlight guard from the scene peak (same formula as ml_render.c).

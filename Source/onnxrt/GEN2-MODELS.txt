@@ -1,0 +1,11 @@
+Gen 2 tone models (ClipGuard Media Player 1.20.0, the player's "Tone models" row: Gen 1 / Gen 2)
+
+The twelve files gamma_*.plxgb, highlight_*.plxgb and shadow_*.plxgb in this folder are the Gen 2 tone models of
+Unplugged DTM by spedagadi: https://github.com/spedagadi/unplugged-dtm , commit c84ecac (28 Dec 2026), folder
+native/models_decomposed_86, unchanged. Licence: GPL-3.0-only (that repository's LICENSE). Its README calls them
+"shipping candidate". The micro contrast head's files are not included (not used here).
+
+The code that reads them is Source/MlGen2.h. It was checked against that repository's own published test values
+(gamma, highlight, shadow: 16 each): 48 of 48 the same.
+
+The three xgb_*.plxgb files are the Gen 1 models, as before, also by spedagadi.

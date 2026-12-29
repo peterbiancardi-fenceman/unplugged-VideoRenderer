@@ -36,6 +36,7 @@
 #include "VideoProcessor.h"
 #include "SubPic/DX11SubPic.h"
 #include "ml_model.h"
+#include "MlGen2.h"   // ClipGuard Media Player 1.20.0: the Gen 2 tone models
 #include "ml_features.h"
 #include "face_detect.h"
 #include "sky_seg.h"
@@ -590,6 +591,15 @@ private:
 	CMLModel m_MLGammaModel;
 	CMLModel m_MLShadowModel;
 	CMLModel m_MLHighlightModel;
+	// ClipGuard Media Player 1.20.0: the Gen 2 tone models (MlGen2.h), used in place of the three above while the player's
+	// "Tone models" row says Gen 2 (ViewShared.mlGen 1) and all twelve files loaded. And the once-a-second line in laser.log: for the three
+	// numbers that go to the picture, the lowest, the highest and the biggest change from one frame to the next in that second.
+	CMLGen2 m_mlGen2;
+	bool m_mlGen2Told = false;
+	ULONGLONG m_mlStatAt = 0;
+	int m_mlStatN = 0, m_mlStatCuts = 0, m_mlStatGen = 0;
+	float m_mlStatMin[3] = {}, m_mlStatMax[3] = {}, m_mlStatStep[3] = {}, m_mlStatPrev[3] = {};
+	bool m_mlStatHasPrev = false;
 	float m_MLIIRGamma = 1.0f;
 	float m_MLPrevL1Max = -1.0f;
 	float m_MLRawTexture = 0.0f;    // BuildMLFeatures out-param (high-freq edge fraction)
@@ -1006,8 +1016,8 @@ private:
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; int32_t dpSmooth, subIgn; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect); 1.19.0: dpSmooth = Smooth deep scenes 0 Off, 1 Mild, 2 Strong; subIgn = Ignore subtitles 0 Off, 1 On
-	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620 && offsetof(ViewShared, dpSmooth) == 624 && offsetof(ViewShared, subIgn) == 628, "ViewShared: the player writes dpProj at 616, dpDark at 620, dpSmooth at 624, subIgn at 628");   // 1.19.0
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; int32_t dpSmooth, subIgn; int32_t mlGen; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect); 1.19.0: dpSmooth = Smooth deep scenes 0 Off, 1 Mild, 2 Strong; subIgn = Ignore subtitles 0 Off, 1 On
+	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620 && offsetof(ViewShared, dpSmooth) == 624 && offsetof(ViewShared, subIgn) == 628 && offsetof(ViewShared, mlGen) == 632, "ViewShared: the player writes dpProj at 616, dpDark at 620, dpSmooth at 624, subIgn at 628");   // 1.19.0
 	HANDLE m_hViewMap = nullptr;
 	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
@@ -1121,13 +1131,13 @@ private:
 	// m_dpStartTo the last frame seen ahead when the shot's first frame got its level (its start, about a second)
 	static constexpr int kDpLead = 32;
 	static constexpr float kDpStep = 1.10f;
-	static constexpr float kDpDeepest = 1.0f / 12.0f;
+	static constexpr float kDpDeepest = 1.0f / 20.0f;   // 1.20.0: Deepest dimming also 16x and 20x (was 1/12)
 	// up after a cut 50, 30 and 20% in its first three frames, and out of black on the first picture frame at once to the least from which kDpStep still gets there in time
 	// picture frame at once to the least from which kDpStep still gets there in time. m_dpQuick: how many are left
 	static constexpr float kDpQuick[3] = { 1.50f, 1.30f, 1.20f };
 	int m_dpQuick = 0;
 	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
-	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 12 ? d : 8); }   // Deepest dimming, for the frames measured from now on
+	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 20 ? d : 8); }   // Deepest dimming, for the frames measured from now on
 	int DpStayDark() const { const int s = m_view.magic == 0x56574543 ? m_view.dpDark : 0; return s >= 0 && s <= 3 ? s : 0; }   // 1.18.0: Stay dark 0 Off, 1 Mild, 2 Strong, 3 Max (an older player: 0)
 	// 1.19.0: Smooth deep scenes. How far every area's lift share is pulled toward the full lift: s -> s + (1 - s) x F x t, F 0.5 Mild,
 	// 0.75 Strong, t 0 at 2x dimming (and less), 1 at 12x, on the dimming's log. 0 = as before (Off, an older player, no dimming)
