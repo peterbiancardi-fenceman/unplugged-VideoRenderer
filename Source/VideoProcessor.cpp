@@ -278,8 +278,9 @@ bool CVideoProcessor::CheckDoviMetadata(const MediaSideDataDOVIMetadata* pDOVIMe
 		return false;
 	}
 
-	// Ignore Profile 7 Full Enhancement Layer as its currently not supported
-	if (SourceIsDoviFel(pDOVIMetadata))
+	// Profile 7 Full Enhancement Layer: only when the enhancement layer is being
+	// decoded and added (2.87.0, Test only); otherwise the HDR10 base plays.
+	if (SourceIsDoviFel(pDOVIMetadata) && !m_bFelAccept)
 		return false;
 
 	for (const auto& curve : pDOVIMetadata->Mapping.curves) {

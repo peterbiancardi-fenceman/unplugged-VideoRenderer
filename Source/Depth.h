@@ -87,7 +87,7 @@ cbuffer DepthMain : register(b0)
 {
 	float4 Gain;   // detail, edges, depth, split view (1 = left half untouched)
 	float4 Map;    // the picture's rect in the input's UV: offset x, y, scale x, y
-	float4 Px;     // input texel size x, y; grain floor; 0
+	float4 Px;     // input texel size x, y; grain floor; the frame's brightest point (DBLE+ lifts up to it), 0 = not held to
 	float4 Lw;     // luma weights; 0
 	float4 Lt;     // half-size luma texel x, y (times the source spacing); 0; 0
 };
@@ -137,6 +137,13 @@ float4 main(PS_INPUT input) : SV_Target
 
 	const float Yn = max(Y + d, 0.0);
 	const float k = clamp((Yn + 0.03) / (Y + 0.03), 0.85, 1.2);   // saturation follows the brightness
-	return float4(max(Yn + (c - Y) * k, 0.0), 1.0);
+	float3 o = max(Yn + (c - Y) * k, 0.0);
+	// DBLE+ measured the frame before this and lifts that peak to full: a strongest colour pushed over it would clip. The guard
+	// above goes by brightness, so a red or blue highlight could get past it. Held to the peak with its hue; every other pixel stays the same.
+	if (Px.w > 0.0) {
+		const float m = max(o.r, max(o.g, o.b)), lim = max(Px.w, max(c.r, max(c.g, c.b)));
+		if (m > lim) o *= lim / m;
+	}
+	return float4(o, 1.0);
 }
 )HLSL";

@@ -1,5 +1,5 @@
 ﻿/*
- * ClipGuard Media Player 1.0.0 (ClipGuard, formerly DBLEFix) -- highlight compensation for projectors with dynamic laser dimming
+ * ClipGuard 2.122.0 (formerly DBLEFix) -- highlight compensation for projectors with dynamic laser dimming
  * (DBLE). In dark scenes the projector lowers the laser and raises the signal
  * gain, which pushes bright highlights into clipping. This lowers highlights in
  * dark pictures first, so after the projector's gain they land below clipping.
@@ -83,7 +83,7 @@ struct ClipGuardShared
 	// log (F11): ClipGuard.exe asks, the renderer saves, ClipGuard.exe uploads
 	uint32_t logRequest;        // written by ClipGuard.exe: id of the latest log asked for (0 = none)
 	uint32_t logDone;           // written by the renderer: id of the last log saved
-	int32_t  logState;          // written by ClipGuard.exe: 0 none, 1 saving, 4 failed, 6 saved
+	int32_t  logState;          // written by ClipGuard.exe: 0 none, 1 saving, 2 sending, 3 sent, 4 failed, 5 no token
 	uint32_t logStateTick;      // written by ClipGuard.exe: GetTickCount() when logState changed
 	// written by ClipGuard.exe
 	float    hotBelowPct;       // "Hot spot below": no hot spot in pictures brighter than this % (0 = off)
@@ -97,23 +97,23 @@ struct ClipGuardShared
 	float    gpuLoad;           // written by ClipGuard.exe while the banner shows: the graphics card's load in % + 1 (0 = not known)
 	int32_t  dimFire;           // written by ClipGuard.exe: "Dim fire": 1 = orange and red lights are hot spots too, 0 = they are left alone
 	int32_t  upscaler;          // written by ClipGuard.exe: "Upscaler": 0 = Normal, 1 = FSRCNNX (2.43.0)
-	int32_t  edition;           // written by ClipGuard.exe: 0 = ClipGuard, 1 = ClipGuard+ (High Performance, Upscaler, Kaleidescape) (2.44.0)
-	int32_t  kscape;            // written by ClipGuard.exe: 1 = Kaleidescape is playing and Look-ahead was switched for it (2.44.0)
+	int32_t  edition;
+	int32_t  kscape;
 	int32_t  dither;            // written by ClipGuard.exe: "Dither": 0 = Static, 1 = Temporal (2.45.0)
 	int32_t  projector;         // written by ClipGuard.exe: "Projector": 0 = Universal, 1 = Titan Noir Max (Predictive) (2.46.0); Valerion (2) removed again in 2.51.2
 	int32_t  lutOff;            // written by ClipGuard.exe: F5, calibration LUT off for comparing (2.48.2)
 	int32_t  lut;               // written by ClipGuard.exe: "LUT": 0 = None, 1 = Titan (titan.cube), 2 = Valerion (valerion.cube) (2.50.0)
 	int32_t  unusedSource;      // was the Test-only Source row (2.52.0-2.63.0), no longer read
-	int32_t  ssr;               // not used in this build (the player writes 0)
-	int32_t  fel;               // not used in this build
-	int32_t  outGamma;          // written by ClipGuard.exe: 0 = 2.2 (Unplugged's), 1 = 2.4, 2 = BT.1886 (0.9.3)
-	int32_t  unusedDoviEl;      // (the Test build's Dolby Vision EL readout; not used here)
-	int32_t  outRange;          // written by ClipGuard.exe: the graphics card's HDMI range, 0 = not known, 1 = RGB Full, 2 = RGB Limited (0.9.3)
-	int32_t  depthDetail;       // written by ClipGuard.exe: ClipBee (0.9.3)
-	int32_t  depthEdges;
-	int32_t  depthWide;
-	int32_t  depthView;
-	uint32_t reserved[1];
+	int32_t  ssr;               // written by ClipGuard.exe: 1 = SSimSuperRes after the upscale (2.85.0)
+	int32_t  fel;               // written by ClipGuard.exe (Test only): 1 = Dolby Vision P7 FEL composed (2.87.0)
+	int32_t  outGamma;          // written by ClipGuard.exe: 0 = 2.2 (Unplugged's), 1 = 2.4, 2 = BT.1886 (2.88.1)
+	int32_t  doviEl;            // written by the renderer: Dolby Vision enhancement layer, 0 = none / not known, 1 = MEL, 2 = FEL (2.89.0)
+	int32_t  outRange;          // written by ClipGuard.exe: the graphics card's HDMI range, 0 = not known, 1 = RGB Full, 2 = RGB Limited (2.92.0)
+	int32_t  depthDetail;       // written by ClipGuard.exe: Depth "Detail" 0-100 (2.93.0)
+	int32_t  depthEdges;        // written by ClipGuard.exe: Depth "Edges" 0-100 (2.93.0)
+	int32_t  depthWide;         // written by ClipGuard.exe: Depth "Depth" 0-100 (2.93.0)
+	int32_t  depthView;         // written by ClipGuard.exe: 0 = on, 1 = off for comparing, 2 = split screen (2.93.0)
+	int32_t  dbleStrength;      // written by ClipGuard.exe: Titan DBLE strength, (High + 1) | (Low + 1) << 8, each 0-100; 0 = 50 / 50 (2.101.0)
 };
 #pragma pack(pop)
 static_assert(sizeof(ClipGuardShared) == 256, "ClipGuardShared must stay 256 bytes (ClipGuard.cs mirrors it)");
@@ -142,14 +142,17 @@ struct ClipGuardSettings
 	float gradedSpot = 0.5f; // graded spot dimming (0 = off)
 	int   spotMask = 1;      // 0 = Patch, 1 = Pixel
 	bool  dimFire = false;   // "Dim fire": false = clearly orange or red lights (flames, candles) are not hot spots
-	int   upscaler = 0;      // "Upscaler": 0 = Normal, 1 = FSRCNNX (neural 2x for 1080p on 4K)
-	bool  plus = false;      // ClipGuard+ (2.44.0): High Performance, Upscaler and Kaleidescape are offered only here
-	bool  kscape = false;    // Look-ahead set by ClipGuard+ for a playing Kaleidescape
-	int   laSource = 0;      // 2.68.0: whose look-ahead: 1 Kaleidescape, 2 Video Processor (capture), 3 Media Player (file), ClipGuard+ Player
-	int   dither = 0;        // "Dither": 0 = Static (the renderer's fixed pattern), 1 = Temporal (moved every frame)
+	int   upscaler = 0;      // "Upscaler": 0 = Normal, 1 = FSRCNNX, 2 = ArtCNN C4F32 (2.85.0) (neural 2x for 1080p on 4K)
+	bool  ssr = false;       // 2.85.0: SSimSuperRes after the upscale
+	bool  fel = false;       // 2.87.0 (Test only): Dolby Vision P7 FEL composed
+	int   outGamma = 0;      // 2.88.1: 0 = 2.2, 1 = 2.4, 2 = BT.1886
 	int   outRange = 0;      // 2.92.0: 0 = not known, 1 = RGB Full, 2 = RGB Limited (from the NVIDIA driver)
 	int   depthDetail = 0, depthEdges = 0, depthWide = 0, depthView = 0;   // 2.93.0: Depth
-	int   outGamma = 0;      // 0.9.3: 0 = 2.2, 1 = 2.4, 2 = BT.1886
+	int   dbleHigh = 50, dbleLow = 50;   // 2.101.0: Titan DBLE High / Low strength (50 = the measured model)
+	bool  plus = false;
+	bool  kscape = false;
+	int   laSource = 0;
+	int   dither = 0;        // "Dither": 0 = Static (the renderer's fixed pattern), 1 = Temporal (moved every frame)
 	bool  lutOff = false;    // F5: the calibration LUT off for comparing (not saved)
 	int   projector = 0;     // "Projector": 0 = Universal (Reactive), 1 = Titan Noir Max (Predictive)
 	int   lut = 0;           // 2.50.0: "LUT": 0 = None, 1 = Titan, 2 = Valerion
@@ -158,6 +161,7 @@ struct ClipGuardSettings
 	int   view       = 0;
 	bool  overlayOn  = false;
 	bool  infoOn     = false;  // info banner (F6)
+	bool  infoMore   = false;  // 2.264.0: with the detail tiles (F6 twice)
 	bool  pinned     = false;
 	bool  testBuild  = false;  // ClipGuard Test: Restart & update, logs sent
 	int   selected   = 0;
@@ -248,10 +252,10 @@ Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 Texture2D spotMask : register(t2);
 SamplerState sampMask : register(s2);
-StructuredBuffer<uint> dpAi : register(t4);    // 1.16.2: AI per area: each area's extra lift for its detail (log2) and how much of a face it is
+StructuredBuffer<uint> dpAi : register(t4);    // 2.244.21: AI per area: each area's extra lift for its detail (log2) and how much of a face it is
 StructuredBuffer<float> dpRoll : register(t5);  // the roll-off shaped by the shot: 17 ceilings x 256 levels (DpRollTable)
 StructuredBuffer<uint2> shpMap : register(t6);  // 960 x 540: each place's level, its area's level (log2 signal), how much shape and how much grain is there; then 256 steps of shpFilm
-StructuredBuffer<uint> dpMap : register(t3);
+StructuredBuffer<uint> dpMap : register(t3);   // 2.244.2: DBLE+'s lift per area: each area's A, B (960 x 540, half floats)
 
 cbuffer ClipGuardMain : register(b0)
 {
@@ -280,15 +284,16 @@ cbuffer ClipGuardMain : register(b0)
 	float RampKnee;        // ramp squeeze: untouched below this signal
 	float RampPeak;        // ramp squeeze: the shown frame's peak (top of the squeeze)
 	float RampKeep;        // while the laser climbs: pixels at or above this keep their level (2 = none)
-	float DpGain;
-	float DpArea;          // 1 = EBL+'s lift per area
+	float IrisGain;        // 2.177.0: iris in dark scenes, Deeper blacks: the picture times this (1 = none)
+	float DpGain;          // 2.240.0: DBLE+: the picture times this after the roll-off (1 = none; 2.233.0-2.238.0 DBLE 2.0's lift)
+	float DpArea;          // 2.244.2: 1 = DBLE+'s lift per area
 	float DpLo;            // the frame's darkest real content (log2 light): no lift
-	float DpHi;            // its average light: all of the lift from there up
-	float DpRollOn;        // 1 = the roll-off goes by dpRoll (the shot's own levels)
+	float DpHi;            // 2.244.7: its average light (was its brightest 0.5%): all of the lift from there up
+	float DpRollOn;        // 1 = the roll-off goes by dpRoll
 	float ShpOn;           // 1 = shape given back in the bright areas (shpMap)
 	float ShpPeak;         // the shot's peak
-	float DpFlat;          // 1.19.0: Smooth deep scenes: the dark areas' share of the lift per area s -> s + (1 - s) x DpFlat (0 = none)
-	float ShpPad1, ShpPad2;
+	float DpFlat;          // 2.252.0: Smooth deep scenes: the dark areas' share of the lift per area s -> s + (1 - s) x DpFlat (0 = none)
+	float ShpPad1;
 };
 
 struct PS_INPUT
@@ -385,7 +390,7 @@ float LightMask(float2 uv)
 // the frame's peak are squeezed under RampCeil so they keep their detail.
 // While the laser climbs, the pixels at the level DBLE goes by (RampKeep)
 // keep it, so the projector still brings its laser up as it would.
-// the squeeze's ceiling and knee: the frame's (RampCeil, RampKnee), or with EBL+'s lift per area the pixel's own
+// 2.244.2: the squeeze's ceiling and knee: the frame's (RampCeil, RampKnee), or with DBLE+'s lift per area the pixel's own
 static float gCeil = 1.0, gKnee = 1.0;
 // DPROLL-HLSL BEGIN
 // level m under the pixel's ceiling Cp, up to the frame's peak P: from 75% of the ceiling up, how far each level goes (in log light)
@@ -411,8 +416,9 @@ float3 Ramp(float3 c)
 	const float P = RampPeak;
 	const float k = gKnee;
 	if (DpRollOn > 0.5) {
-		// 1.19.1 (fix by greg1999, GitHub issue #2): RollShot changes nothing below its start (0.75 of the ceiling), so the pixel is
-		// returned as it is there. Dividing by max(m, 1e-6) turned a pixel below black in all three colours (16-bit float) bright.
+		// 2.254.2 (fix by greg1999, GitHub issue #2 on the public player): RollShot changes nothing below its start (0.75 of the
+		// ceiling), so the pixel is returned as it is there. Dividing by max(m, 1e-6) turned a pixel below black in all three colours
+		// (16-bit float) bright.
 		if (P <= gCeil + (P > 1.0 ? 0.0 : 0.005) || m <= 0.75 * gCeil)
 			return c;
 		return c * (RollShot(m, gCeil, P, RampCeil) / m);
@@ -509,10 +515,14 @@ float3 Fix(float3 c, float wRaw, float wGrade, float wAnchor, float gAnchor, flo
 
 float4 main(PS_INPUT input) : SV_Target
 {
-	const float4 c = tex.Sample(samp, input.Tex);
+	const float4 c0 = tex.Sample(samp, input.Tex);
 	if (Bypass > 0.5)
-		return c;
+		return c0;
 	gCeil = RampCeil; gKnee = RampKnee;
+	// 2.177.0: iris in dark scenes, Deeper blacks: the picture is raised by what the closed iris takes
+	// away, before the fix (so the squeeze works on the levels the projector gets)
+	float3 cg = c0.rgb * max(IrisGain, 1.0);
+	const float4 c = float4(cg, c0.a);
 
 	// Picture position, 0..1 across the picture.
 	const float2 mu = (input.Tex - SrcMap.xy) / SrcMap.zw;
@@ -544,11 +554,11 @@ float4 main(PS_INPUT input) : SV_Target
 
 	float lift = max(DpGain, 1.0);
 	if (DpArea > 0.5) {
-		// EBL+'s lift per area: each pixel's area = A x its own log light + B (guided filter: texture
+		// 2.244.2: DBLE+'s lift per area (2.230.2's): each pixel's area = A x its own log light + B (guided filter: texture
 		// smoothed over, strong edges kept; noise under the frame's darkest real content left out). From that darkest
-		// content (no lift) to the frame's average light (all of it) the share of the lift rises evenly with the area's
+		// content (no lift) to the frame's average light (all of it; 2.244.7) the share of the lift rises evenly with the area's
 		// level. The roll-off is the whole picture's, with the pixel's own lift: what it lifts past full is bent under it.
-		const float lY = log2(max(dot(pow(saturate(c.rgb), 2.4), float3(0.2126, 0.7152, 0.0722)), 1e-6));
+		const float lY = log2(max(dot(pow(saturate(c0.rgb), 2.4), float3(0.2126, 0.7152, 0.0722)), 1e-6));
 		const float2 g = saturate(mu) * float2(960.0, 540.0) - 0.5;
 		const int2 g0 = (int2)floor(g);
 		const float2 fr = g - (float2)g0;
@@ -563,10 +573,10 @@ float4 main(PS_INPUT input) : SV_Target
 			}
 		const float area = AB.x * max(lY, DpLo) + AB.y;
 		const float share0 = saturate((area - DpLo) / max(DpHi - DpLo, 0.5));
-		const float share = share0 + (1.0 - share0) * DpFlat;   // 1.19.0: Smooth deep scenes (0 = as before)
+		const float share = share0 + (1.0 - share0) * DpFlat;   // 2.252.0: Smooth deep scenes (0 = as before)
 		// 2.244.21: AI per area: a face gets all of the lift; dark areas' detail is made stronger (never more than all of the lift)
 		lift = DpArea > 1.5 ? clamp(pow(lift, lerp(share, 1.0, saturate(ai.y))) * exp2(ai.x), min(1.0, lift), lift) : pow(lift, share);
-		gCeil = 1.0 / lift; gKnee = RampKnee / max(RampCeil, 1e-4) * gCeil;   // 1.16.2: the frame's knee share (was 0.75)
+		gCeil = 1.0 / lift; gKnee = RampKnee / max(RampCeil, 1e-4) * gCeil;   // 2.244.23: the frame's knee share (was 0.75)
 	}
 	float3 o = Fix(c.rgb, wRaw, wm.g, wm.b, wm.a, input.Tex) * lift;
 	if (ShpOn > 0.5)
@@ -642,9 +652,9 @@ struct ClipGuardMainCB
 	float spotCount, anchor, gradeCeil, gradeOn;
 	float spotEase[4][4];
 	float spotPixel, spotRad, rampCeil, rampKnee;
-	float rampPeak, rampKeep, dpGain, dpArea;   // EBL+'s lift
-	float dpLo, dpHi, dpRollOn, shpOn;
-	float shpPeak, dpFlat, shpPad1, shpPad2;   // 1.19.0: dpFlat (was shpPad0)
+	float rampPeak, rampKeep, irisGain, dpGain;   // 2.240.0: DBLE+'s lift (2.239.0 pad3; 2.233.0-2.238.0 DBLE 2.0's d2Gain)
+	float dpArea, dpLo, dpHi, dpRollOn;   // 2.244.2: DBLE+'s lift per area
+	float shpOn, shpPeak, dpFlat, shpPad1;   // 2.252.0: dpFlat (was shpPad0)
 };
 static_assert(sizeof(ClipGuardMeasureCB) == 48 && sizeof(ClipGuardMainCB) == 336, "DBLE cbuffer size");
 
@@ -658,7 +668,7 @@ public:
 	static constexpr DWORD kOverlayHideMs = 8000;
 	static constexpr int   kRows = 22;   // 2.63.1: the Test-only Source row is gone
 	static constexpr int   kRowUpscaler = 15;
-	static constexpr int   kRowLut = 18;   // 1.1.0: the LUT row is gone (the player's Calibration LUT does it)
+	static constexpr int   kRowLut = 18;   // 2.124.0: the LUT row is gone (the player's Calibration LUT does it)
 	// Menu rows shown: ClipGuard (not +) leaves out Upscaler; no edition shows LUT.
 	int Rows() const { return kRows - 1 - (m_s.plus ? 0 : 1); }
 	// The setting behind a shown row.
@@ -1012,8 +1022,10 @@ public:
 			if (SUCCEEDED(hr)) hr = m_FontH.InitDeviceObjects(pDevice, pContext);
 			if (SUCCEEDED(hr)) hr = m_FontL.InitDeviceObjects(pDevice, pContext);
 			if (SUCCEEDED(hr)) hr = m_FontG.InitDeviceObjects(pDevice, pContext);
-			if (SUCCEEDED(hr)) hr = m_FontL2.InitDeviceObjects(pDevice, pContext);   // 0.9.1
+			if (SUCCEEDED(hr)) hr = m_FontL2.InitDeviceObjects(pDevice, pContext);   // 2.86.1
 			if (SUCCEEDED(hr)) hr = m_FontG2.InitDeviceObjects(pDevice, pContext);
+			for (auto& cf : m_FontC) if (SUCCEEDED(hr)) hr = cf.InitDeviceObjects(pDevice, pContext);   // 2.263.0
+			m_fontCk = m_fontCkTried = 0;
 			m_fontH = 0;
 		}
 		if (FAILED(hr)) {
@@ -1063,6 +1075,8 @@ public:
 		m_FontG.InvalidateDeviceObjects();
 		m_FontL2.InvalidateDeviceObjects();
 		m_FontG2.InvalidateDeviceObjects();
+		for (auto& cf : m_FontC) cf.InvalidateDeviceObjects();   // 2.263.0
+		m_fontCk = m_fontCkTried = 0;
 		m_fontH = 0;
 		m_pDevice = nullptr;
 		m_pContext = nullptr;
@@ -1071,8 +1085,8 @@ public:
 	bool Ready() const { return m_pPSMain && m_pPSMeasure && m_pCBMain && m_pCBMeasure && m_pMeasureTex[1] && m_pStaging[1][kStaging - 1] && m_pMaskSRV[1] && m_pMaskSampler; }
 	UINT CellsX() const { return m_cx; }
 	UINT CellsY() const { return m_cy; }
-	int LookAheadFrames() const { return m_s.enabled ? std::min(m_s.lookAhead, 12) : 0; }   // ClipGuard's method (1.8.0: at most 12)
-	int HoldFrames() const { return m_s.enabled ? m_s.lookAhead : 0; }   // 1.8.0: the frames the picture is held (24 = Ultra High Performance)
+	int LookAheadFrames() const { return m_s.enabled ? std::min(m_s.lookAhead, 12) : 0; }   // ClipGuard's method (2.167.0: at most 12)
+	int HoldFrames() const { return m_s.enabled ? m_s.lookAhead : 0; }   // 2.167.0: the frames the picture is held (24 = Ultra High Performance)
 	// Frames the shown picture is behind the newest measurement (look-ahead beyond 2).
 	int Lead() const { return std::max(0, LookAheadFrames() - 2); }
 	// Of those frames, how many confirm a new mid-scene light before its patch
@@ -1267,13 +1281,13 @@ public:
 	float m_rampFallL0 = 1.0f;
 	float m_rampCeil = 1.0f, m_rampKnee = 1.0f, m_rampKeep = 2.0f;
 	float m_dbleP = 1.0f;   // the level of the brightest 0.05% of the picture (what DBLE goes by)
-	// 1.15.0: Titan Noir Max DBLE High (Predictive), from confirmed DBLE behaviour: the laser DBLE aims for, by area
-	// (m_dbleT, light share; m_dbleA the bright area that sets it), smoothed like m_dblePs (m_dbleTs); a rise keeps the
-	// old level on the frame that starts it (m_riseFirst: DBLE assumed a frame late, the safe side)
+	// 2.234.0: Titan Noir Max DBLE High (Predictive), DBLE's rule read from its FPGA on 13 Dec 2026: the laser DBLE aims
+	// for, by area (m_dbleT, light share; m_dbleA the bright area that sets it), smoothed like m_dblePs (m_dbleTs); a rise
+	// keeps the old level on the frame that starts it (m_riseFirst: DBLE assumed a frame late, the safe side)
 	float m_dbleT = 1.0f, m_dbleA = 0.0f, m_dbleTs = 1.0f, m_riseTgt = 1.0f;
 	bool m_riseFirst = false;
 	bool HighRule() const { return m_s.projector == 1 && !m_ebl; }
-	// 1.11.0: DBLE off at cuts (Titan Noir Max DBLE High (Predictive), files with look-ahead). When a
+	// 2.169.0: DBLE off at cuts (Titan Noir Max DBLE High (Predictive), files with look-ahead). When a
 	// measured frame needs kDcGap more laser than DBLE will have ready, the player switches DBLE off
 	// over adb (IDisplayManager 172) from m_dcLead frames before that frame is shown until m_dcBack
 	// frames after it, and the model takes the laser as full there (no squeeze). The frames before it
@@ -1286,19 +1300,19 @@ public:
 	bool m_dcTrig = false;                   // this measured frame started one
 	unsigned m_dcCount = 0;
 	void SetDbleCut(bool on, int lead, int back) { m_dcSet = on; m_dcLead = std::clamp(lead, 0, kMaxLead); m_dcBack = std::clamp(back, 0, 72); }
-	// 1.15.0: Valerion EBL: the player switches the Valerion's EBL with the same decisions (any projector
+	// 2.201.0: Valerion EBL: the player switches the Valerion's EBL with the same decisions (any projector
 	// mode; the Titan's DBLE High model stands in for when a cut needs the laser). The picture is not
 	// squeezed by the model outside the Titan modes.
 	bool m_ebl = false;
 	void SetEbl(bool on) { m_ebl = on; }
-	void SetSubIgnore(bool on) { m_subIgnore = on; }   // 1.19.0: Ignore subtitles
+	void SetSubIgnore(bool on) { m_subIgnore = on; }   // 2.253.0: Ignore subtitles
 	bool m_subIgnore = false;
 	bool Ebl() const { return m_ebl; }
 	bool DecideMode() const { return m_s.projector == 1 || m_ebl; }
 	bool DbleCutActive() const { return m_dcSet && m_s.enabled && DecideMode() && Lead() >= 1 && !m_outputPQ; }
 	bool DbleWantOff() const { return DbleCutActive() && m_snapCount > 0 && ShownSnap().dbleOff; }   // the shown frame's state
 	unsigned DbleCutCount() const { return m_dcCount; }
-	// 1.12.0: DBLE only in dark scenes (TITAN, test). The scene is dark while the level DBLE goes by (the
+	// 2.171.0: DBLE only in dark scenes (TITAN, test). The scene is dark while the level DBLE goes by (the
 	// brightest 0.05%, smoothed: the banner's DBLE level) is under the player's threshold. DBLE is wanted
 	// off once the level has stayed at or over it for kDdOffFrames frames in a row (2.171.1: 3 s, so a dark scene passing a window keeps DBLE on), and on again once it has
 	// stayed under it for as many. The switch is sent when the deciding frame is shown; the projector
@@ -1312,45 +1326,68 @@ public:
 	bool  m_ddOff = false;      // from this measured frame on DBLE is wanted off (not a dark scene)
 	bool  m_ddFull = false;     // the model takes the laser as full for this measured frame
 	int   m_ddRun = 0, m_ddLag = 0;
-	void SetDbleDark(bool on, int level) { m_ddSet = on; m_ddBelow = (float)std::clamp(level, 1, 255) / 255.0f; }
+	void SetDbleDark(bool on, int level) { m_ddSet = on; m_ddBelow = (float)std::clamp(level, 1, 255) / 255.0f; m_ddAvg = false; }
+	// 2.242.0: the TITAN judges dark by the picture's average level (0.5-50%, x10 from the player): a
+	// dark shot with a few lights stays dark; the Valerion's EBL keeps the brightest 0.05% (SetDbleDark)
+	bool  m_ddAvg = false;
+	float m_avgIn = -1.0f;      // the renderer's average level of the frame entering the model (-1 = not measured)
+	float m_avgUsed = 0.0f;     // what dark scenes went by for it (the banner's Average level)
+	void SetDbleDarkAvg(bool on, int avg10) { m_ddSet = on; m_ddBelow = (float)std::clamp(avg10, 5, 500) / 1000.0f; m_ddAvg = true; }
+	void SetAvgIn(float a) { m_avgIn = a; }
+	bool  DbleDarkAvg() const { return m_ddAvg; }
+	float DbleDarkBelowAvg() const { return m_ddBelow * 100.0f; }
+	float AvgShown() const { return m_snapCount > 0 ? ShownSnap().avg * 100.0f : -1.0f; }
 	bool DbleDarkActive() const { return m_ddSet && m_s.enabled && DecideMode() && Lead() >= 1 && !m_outputPQ; }
 	bool DbleDarkOff() const { return DbleDarkActive() && m_snapCount > 0 && ShownSnap().ddOff; }   // the shown frame's state
 	int  DbleDarkBelow() const { return (int)(m_ddBelow * 255.0f + 0.5f); }
-	// 1.11.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
+	// 2.177.0: iris in dark scenes (TITAN, test). The renderer decides from the look-ahead (DX11VideoProcessor)
+	// and the player closes the iris to F7.0 over adb; with Deeper blacks the picture is multiplied here.
+	float m_irisGain = 1.0f;
+	void SetIrisGain(float g) { m_irisGain = std::clamp(g, 1.0f, 5.0f); }
+	bool IrisOk() const { return m_s.enabled && m_s.projector == 1 && !m_outputPQ; }
+	// 2.170.0: DBLE off at cuts, decided early. With the 24-frame hold the renderer measures each frame as
 	// it enters the hold (the level of its brightest 0.05%, DX11VideoProcessor's DbleMeasure) and runs this
 	// small copy of the DBLE High laser model on it, so a window can start up to about 22 frames before the
 	// frame that needs the laser is shown. The main model above is then only told which measured frames
-	// are inside a window (SetDbleExt); with a shorter hold it decides by itself, at most 10 frames early.
+	// are inside a window (SetDbleExt); with a shorter hold it decides by itself as in 2.169.0.
 	bool m_dcExt = false, m_dcExtHold = false;
 	void SetDbleExt(bool use, bool hold) { m_dcExt = use; m_dcExtHold = use && hold; }
-	// EBL+ (Valerion): the program on the projector holds the laser from the player's start to its end. SetDpHold: it does
+	// 2.244.0: DBLE+ (TITAN, private): the laser app holds the laser from the player's start to its end. SetDpHold: it does
 	// (DBLE is off: the model's laser is full, nothing is squeezed for DBLE). SetDpLift: the shown frame's lift (C = what
 	// the laser shows now, in signal; P = the frame's true brightest pixel).
 	bool m_dpHold = false, m_dpLift = false;
-	float m_dpC = 1.0f, m_dpP = 1.0f, m_dpK = 0.75f;   // m_dpK 1.16.2: where the roll-off starts, as a share of C
+	float m_dpC = 1.0f, m_dpP = 1.0f, m_dpK = 0.75f;   // m_dpK 2.244.23: where the roll-off starts, as a share of C
 	void SetDpHold(bool h, bool val) { m_dpHold = h; m_dpVal = h && val; }
-	bool m_dpVal = false;
+	bool m_dpVal = false;   // 2.244.17: it is the Valerion's EBL+: as the TITAN's DBLE+, in any projector mode (the Guard and Hot spot rules don't run beside it)
 	void SetDpLift(bool lift, float C, float P, float K = 0.75f) { m_dpLift = lift; m_dpC = std::clamp(C, 0.05f, 1.0f); m_dpP = std::clamp(std::max(P, m_dpC), 0.0f, 1.25f); m_dpK = std::clamp(K, 0.75f, 0.95f); }
-	// the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
-	bool m_dpArea = false, m_dpAi = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;   // m_dpAi 1.16.2: AI per area (its map is bound to t4)
-	float m_dpFlat = 0.0f;   // 1.19.0: Smooth deep scenes (CDX11VideoProcessor::DpFlat), with the lift per area only
+	// 2.244.2: the lift per area (the map is bound to t3); lo / hi: the frame's darkest real content and brightest 0.5%
+	bool m_dpArea = false, m_dpAi = false; float m_dpLo = 0.0f, m_dpHi = 1.0f;   // m_dpAi 2.244.21: AI per area (its map is bound to t4)
 	bool m_shpOn = false; float m_shpPeak = 1.0f;   // shape given back in the bright areas (its map is bound to t6)
+	float m_dpFlat = 0.0f;   // 2.252.0: Smooth deep scenes (CDX11VideoProcessor::DpFlat), with the lift per area only
 	bool m_dpRoll = false;   // the roll-off goes by the shot's table (bound to t5)
 	void SetDpArea(bool on, float lo, float hi, bool ai = false) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; }
-	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f; bool rising = false, falling = false, have = false; int win = 0; };
+	// 2.239.0: + ts / riseTgt / first: the DBLE High (Predictive) model's rules (2.234.0), as the main model
+	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f, ts = 1.0f, riseTgt = 1.0f; bool rising = false, falling = false, have = false, first = false; int win = 0; };
 	DcEarly m_de;
 	void EarlyReset() { m_de = DcEarly(); }
 	float EarlyLaser() const { return m_de.L; }
-	// One frame, in order, as it enters the hold: p = the level of its brightest 0.05% (0-1). Returns 2 when
-	// the frame is inside a window (DBLE off, laser full), 0 when not; trig: this frame starts a window.
-	int EarlyStep(float p, bool& trig)
+	// One frame, in order, as it enters the hold: p = the level of its brightest 0.05% (0-1); dT / dA = the laser
+	// DBLE High aims for by area and the bright area that sets it (the same rule as the main model, 2.234.0). Returns
+	// 2 when the frame is inside a window (DBLE off, laser full), 0 when not; trig: this frame starts a window.
+	// 2.239.0: the TITAN's DBLE High uses the main model's rules (lowest 20%, level by area, rise by area, 2.5 s
+	// falls, the rise's first frame kept); before, this copy still had the old model (brightest 0.05% ^ 2.15, lowest
+	// 23%, 1.3 s rises, 2.3 s falls). The Valerion's EBL decisions keep the old rules, as the main model does.
+	int EarlyStep(float p, float dT, float dA, bool& trig)
 	{
 		DcEarly& e = m_de;
 		trig = false;
+		const bool hi = HighRule();
 		if (!e.have || std::fabs(p - e.ps) > 0.15f) e.ps = p;   // the start, or a jump (a cut): at once
 		else if (std::fabs(p - e.ps) > kDbleHold) e.ps += kDbleRate * (p - e.ps);
+		if (!e.have || std::fabs(dT - e.ts) > 0.15f) e.ts = dT;
+		else if (std::fabs(dT - e.ts) > kDbleHold) e.ts += kDbleRate * (dT - e.ts);
 		e.have = true;
-		const float tgt = std::clamp(std::pow(std::max(e.ps, 0.0f), kRampGamma), kLaserFloor, 1.0f);
+		const float tgt = hi ? std::clamp(e.ts, 0.20f, 1.0f) : std::clamp(std::pow(std::max(e.ps, 0.0f), kRampGamma), kLaserFloor, 1.0f);
 		bool hold = false;
 		if (e.win > 0) { e.win--; hold = true; }
 		else if (tgt - e.L >= kDcGap) { e.win = std::max(m_dcBack - 1, 0); hold = true; trig = true; m_dcCount++; }
@@ -1358,6 +1395,26 @@ public:
 			e.L = 1.0f;
 			e.rising = false;
 			e.falling = false;
+			e.first = false;
+		} else if (hi && tgt < e.L - 0.001f) {
+			e.rising = false; e.first = false;
+			if (!e.falling) { e.falling = true; e.fallL0 = e.L; }
+			const float rate = std::max(0.02f, (e.fallL0 - tgt) / 2.5f);
+			e.L = std::max(tgt, e.L - rate * kRampDt);
+		} else if (hi && tgt > e.L + 0.001f) {
+			e.falling = false;
+			if (!e.rising || tgt > e.riseTgt + 0.005f) {
+				float dur = 2.5f;
+				if (dA >= 0.5f) dur = 0.0f;
+				else if (dA >= 0.1f) dur = 0.6f * (1.0f - std::log(dA / 0.1f) / std::log(5.0f));
+				else if (dA >= 0.01f) dur = 2.5f + (0.6f - 2.5f) * std::log10(dA / 0.01f);
+				e.first = !e.rising;
+				e.rising = true;
+				e.L0 = e.L; e.riseTgt = tgt; e.Dur = dur;
+			}
+			if (e.first) e.first = false;
+			else e.L = e.Dur <= kRampDt ? tgt : std::min(tgt, e.L + (e.riseTgt - e.L0) * kRampDt / e.Dur);
+			if (e.L >= tgt - 0.001f) e.rising = false;
 		} else if (tgt < e.L - 0.001f) {
 			e.rising = false;
 			if (!e.falling) { e.falling = true; e.fallL0 = e.L; }
@@ -1381,6 +1438,8 @@ public:
 		}
 		return hold ? 2 : 0;
 	}
+	float m_srcClipNow = 0.0f, m_srcClipShown = 0.0f;   // 2.103.0: share of the picture flat at the frame's peak (source clipping); shown: held 2 s
+	ULONGLONG m_srcClipUntil = 0;
 	float m_dblePs = 1.0f;  // 2.47.1: the same, smoothed: wobbles under kDbleHold are ignored, real changes followed over about half a second
 	static constexpr float kDbleHold = 0.03f;
 	static constexpr float kDbleRate = 0.15f;   // per frame
@@ -1388,42 +1447,43 @@ public:
 	void UpdateRamp()
 	{
 		m_rampTick = GetTickCount64();
-		if ((!MeasuredMode() && !m_ebl) || !m_haveMeasure || m_outputPQ) {   // 1.15.0: the Valerion EBL decisions run in any mode
-			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f; m_dbleTs = 1.0f; m_riseFirst = false;   // 1.15.0: + m_dbleTs
-			m_dcWin = 0; m_dcHold = false; m_dcTrig = false;   // 1.11.0
-			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 1.12.0
+		if ((!MeasuredMode() && !m_ebl) || !m_haveMeasure || m_outputPQ) {   // 2.201.0: the Valerion EBL decisions run in any mode
+			m_rampL = 1.0f; m_rampRising = false; m_rampFalling = false; m_dblePs = 1.0f; m_dbleTs = 1.0f; m_riseFirst = false;   // 2.234.0: + m_dbleTs
+			m_dcWin = 0; m_dcHold = false; m_dcTrig = false;   // 2.169.0
+			m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0;   // 2.171.0
 			m_rampCeil = m_rampKnee = 1.0f;
 			m_rampKeep = 2.0f;
 			return;
 		}
 		// 2.47.2: a scene cut jumps straight to the new shot's level; smoothing is only for wobbles within a shot.
+		m_avgUsed = m_avgIn >= 0.0f ? m_avgIn : m_picture / 100.0f;   // 2.242.0: the renderer's average; ClipGuard's own if not measured
 		if (m_cutFrame) m_dblePs = m_dbleP;
 		else if (std::fabs(m_dbleP - m_dblePs) > kDbleHold) m_dblePs += kDbleRate * (m_dbleP - m_dblePs);
-		// 1.15.0: DBLE High: the laser by area, never under 20% (was the brightest 0.05%'s level ^ 2.15, never under 23%)
+		// 2.234.0: DBLE High: the laser by area, never under 20% (was the brightest 0.05%'s level ^ 2.15, never under 23%)
 		const bool hi = HighRule();
 		if (hi) {
 			if (m_cutFrame) m_dbleTs = m_dbleT;
 			else if (std::fabs(m_dbleT - m_dbleTs) > kDbleHold) m_dbleTs += kDbleRate * (m_dbleT - m_dbleTs);
 		}
 		const float tgt = hi ? std::clamp(m_dbleTs, 0.20f, 1.0f) : RampTarget(m_dblePs);
-		// 1.11.0: DBLE off at cuts: a frame that needs kDcGap more laser than DBLE has ready starts a
+		// 2.169.0: DBLE off at cuts: a frame that needs kDcGap more laser than DBLE has ready starts a
 		// window of m_dcBack frames with DBLE off; inside it the laser is full, so nothing is squeezed
 		m_dcTrig = false;
 		if (!DbleCutActive()) { m_dcWin = 0; m_dcHold = false; }
-		else if (m_dcExt) { m_dcWin = 0; m_dcHold = m_dcExtHold; }   // 1.11.0: decided as the frame entered the hold
+		else if (m_dcExt) { m_dcWin = 0; m_dcHold = m_dcExtHold; }   // 2.170.0: decided as the frame entered the hold
 		else if (m_dcWin > 0) { m_dcWin--; m_dcHold = true; }
 		else if (tgt - m_rampL >= kDcGap) { m_dcWin = std::max(m_dcBack - 1, 0); m_dcHold = true; m_dcTrig = true; m_dcCount++; }
 		else m_dcHold = false;
-		// 1.12.0: DBLE only in dark scenes
+		// 2.171.0: DBLE only in dark scenes
 		if (!DbleDarkActive()) { m_ddOff = false; m_ddFull = false; m_ddRun = 0; m_ddLag = 0; }
 		else {
-			const bool dark = m_dblePs < m_ddBelow;
+			const bool dark = m_ddAvg ? m_avgUsed < m_ddBelow : m_dblePs < m_ddBelow;   // 2.242.0: the TITAN by the average
 			if (dark == m_ddOff) {   // the picture is on the other side of the line from DBLE's state
 				if (++m_ddRun >= (dark ? kDdOnFrames : kDdOffFrames)) { m_ddOff = !dark; m_ddRun = 0; m_ddLag = m_ddOff ? kDdOffLag : kDdOnLag; }
 			} else m_ddRun = 0;
 			if (m_ddLag > 0 && --m_ddLag == 0) m_ddFull = m_ddOff;
 		}
-		if (m_dcHold || m_ddFull || m_dpHold) {
+		if (m_dcHold || m_ddFull || m_dpHold) {   // 2.240.0: + DBLE+
 			m_rampL = 1.0f;
 			m_rampRising = false;
 			m_rampFalling = false;
@@ -1431,12 +1491,12 @@ public:
 			m_rampRising = false;
 			// 2.60.0: a steady fall that reaches the new level in kRampFallDur (measured).
 			if (!m_rampFalling) { m_rampFalling = true; m_rampFallL0 = m_rampL; }
-			const float rate = std::max(0.02f, (m_rampFallL0 - tgt) / (hi ? 2.5f : kRampFallDur));   // 1.15.0: High 2.5 s
+			const float rate = std::max(0.02f, (m_rampFallL0 - tgt) / (hi ? 2.5f : kRampFallDur));   // 2.234.0: High 2.5 s (FPGA, 13 Dec)
 			m_rampL = std::max(tgt, m_rampL - rate * kRampDt);
 		} else if (tgt > m_rampL + 0.001f && hi) {
-			// 1.15.0: DBLE High's rise by the size of the bright area: at once for half the screen or more, about 0.6 s at
-			// 10%, about 2.5 s at 1% or less (blended on the area's log), a steady climb. The frame that starts it keeps the
-			// old level (DBLE assumed a frame late: that frame is protected).
+			// 2.234.0: DBLE High's rise by the size of the bright area (FPGA level register, 13 Dec 2026): at once for half
+			// the screen or more, about 0.6 s at 10%, about 2.5 s at 1% or less (blended on the area's log), a steady climb.
+			// The frame that starts it keeps the old level (DBLE assumed a frame late: that frame is protected).
 			m_rampFalling = false;
 			if (!m_rampRising || tgt > m_riseTgt + 0.005f) {
 				float dur = 2.5f;
@@ -1466,15 +1526,20 @@ public:
 			m_rampRising = false;
 			m_rampFalling = false;
 		}
-		if (!MeasuredMode()) {   // 1.15.0: Valerion EBL only: decisions made, the picture is not squeezed
+		if (!MeasuredMode()) {   // 2.201.0: Valerion EBL only: decisions made, the picture is not squeezed
 			m_rampCeil = m_rampKnee = 1.0f;
 			m_rampKeep = 2.0f;
 			return;
 		}
 		const bool on = m_s.enabled && m_rampL < 0.995f;
-		m_rampCeil = on ? std::pow(m_rampL, 1.0f / kRampGamma) : 1.0f;
-		m_rampKnee = on ? kRampKnee * m_rampCeil : 1.0f;
-		m_rampKeep = 2.0f;   // 1.2.5: the keep-band off (it switched on and off with every small rise of the modelled laser: flicker in white areas)
+		// 2.101.0: DBLE strength (0-100, 50 = the measured model) moves the ceiling: 100 lowers it
+		// 15%, 0 raises it 15% (never above full); the knee keeps its share, so it moves with it.
+		const float str = (float)(LowMode() ? m_s.dbleLow : m_s.dbleHigh);
+		const float strF = 1.0f + (50.0f - str) / 50.0f * 0.15f;
+		m_rampCeil = on ? std::min(1.0f, std::pow(m_rampL, 1.0f / kRampGamma) * strF) : 1.0f;
+		if (m_rampCeil >= 0.999f) m_rampCeil = 1.0f;
+		m_rampKnee = m_rampCeil < 1.0f ? kRampKnee * m_rampCeil : 1.0f;
+		m_rampKeep = 2.0f;   // 2.149.0 (test): the keep-band off (2.138.0 turned it on: (on && m_rampRising) ? m_dblePs : 2.0f)
 	}
 	bool TitanMode() const { return m_s.projector == 1 || m_s.projector == 3; }
 	// 2.49.0: a measured projector model replaces the Guard and Hot spot rules (2.51.2: the Titan only; the Valerion model was removed).
@@ -1482,7 +1547,7 @@ public:
 	// 2.60.0: the projector row's names (3: Titan Noir Max DBLE Low; 2 was the Valerion, retired).
 	const wchar_t* ProjectorName() const
 	{
-		if (m_dpVal) return L"Valerion Max EBL+";
+		if (m_dpVal) return L"Valerion Max EBL+";   // 2.244.17   // 2.244.18: nothing is predicted, ClipGuard sets the laser
 		return m_s.projector == 1 ? L"Titan Noir Max DBLE High (Predictive)"
 			: m_s.projector == 3 ? L"Titan Noir Max DBLE Low (Predictive)" : L"Universal (Reactive)";
 	}
@@ -1551,10 +1616,13 @@ public:
 	int LutState() const { return m_s.lutOff ? 3 : m_lutState; }   // 3 = off with F5
 	const std::wstring& LutDesc() const { return m_lutDesc; }
 	// The shown frame: the level DBLE goes by and the level highlights clip at (0-255; 255 = no squeeze).
+	float SourceClip() const { return m_srcClipShown; }   // 2.103.0: 0 = none
+	float SourceClipNow() const { return m_srcClipNow; }
+	int   DbleStrength() const { return LowMode() ? m_s.dbleLow : m_s.dbleHigh; }   // 2.101.0
 	float DbleLevel() const { return ShownSnap().dbleP * 255.0f; }
 	float ClipLevel() const { const float c = ShownSnap().rampCeil; return c < 0.999f ? c * 255.0f : 255.0f; }
 	// The shown frame's ramp: the laser the squeeze follows, % of full (100 = no squeeze).
-	float RampPct() const { const float c = ShownSnap().rampCeil; return c < 0.999f ? std::pow(std::max(c, 0.0f), kRampGamma) * 100.0f : 100.0f; }
+	float RampPct() const { const float l = ShownSnap().rampLas; return l < 0.995f ? l * 100.0f : 100.0f; }   // 2.101.0: the modelled laser itself (the ceiling now also carries the strength)
 
 	// ---- look-ahead state ------------------------------------------------------------
 	// The state worked out from each measured frame is queued, and the main pass
@@ -1567,7 +1635,7 @@ public:
 	struct Snap
 	{
 		float ceil = 1.0f, knee = 0.3f, spotScale = 1.0f, hotSmooth = 0.0f, peak = 1.0f;
-		float rampCeil = 1.0f, rampKnee = 1.0f, rampPeak = 1.0f, rampKeep = 2.0f, dbleP = 1.0f;   // Projector Titan Noir Max: the ramp squeeze for this frame
+		float rampCeil = 1.0f, rampKnee = 1.0f, rampPeak = 1.0f, rampKeep = 2.0f, dbleP = 1.0f, rampLas = 1.0f;   // Projector Titan Noir Max: the ramp squeeze for this frame
 		float spotCenter[kMaxSpots][2] = {};
 		float spotEase[kMaxSpots] = {};
 		int   spotDrawn = 0;
@@ -1583,8 +1651,9 @@ public:
 		// smoothing), whether it starts a scene, and its graded spot target.
 		float target = 0.0f, smooth = 0.0f;
 		bool  cut = false;
-		bool  dbleOff = false;   // 1.11.0: DBLE off at cuts: DBLE is switched off while this frame shows
-		bool  ddOff = false;     // 1.12.0: DBLE only in dark scenes: DBLE is wanted off while this frame shows
+		bool  dbleOff = false;   // 2.169.0: DBLE off at cuts: DBLE is switched off while this frame shows
+		float avg = 0.0f;        // 2.242.0: the average level dark scenes went by (0-1)
+		bool  ddOff = false;     // 2.171.0: DBLE only in dark scenes: DBLE is wanted off while this frame shows
 		float gradeTarget[kMaxCellsX * kMaxCellsY] = {};
 	};
 
@@ -1610,16 +1679,17 @@ public:
 		sn.spotDrawn = m_spotDrawn;
 		sn.grid = m_grid;
 		sn.gradeCeil = m_gradeCeil;
-		sn.rampCeil = m_rampCeil; sn.rampKnee = m_rampKnee; sn.rampPeak = 1.0f;   // 2.47.1: a fixed curve up to full white, so a level always comes out the same (the frame's peak made lights flicker)
+		sn.rampCeil = m_rampCeil; sn.rampKnee = m_rampKnee; sn.rampPeak = 1.0f; sn.rampLas = (m_s.enabled && MeasuredMode() && m_rampL < 0.995f) ? m_rampL : 1.0f;   // 2.47.1: a fixed curve up to full white, so a level always comes out the same (the frame's peak made lights flicker)
 		// 2.49.0: these two had ended up inside the comment above since 2.47.1, so the
-		// keep was never used and the banner's DBLE level always read 255. The level is
-		// shown again; the keep stays off, as in every build tested since 2.47.1.
-		sn.rampKeep = 2.0f;
+		// keep was never used. 2.138.0: the keep is back on (as designed in 2.47.0): while
+		// the laser climbs, the pixels at the level DBLE goes by keep it.
+		sn.rampKeep = m_rampKeep;
 		sn.dbleP = m_dblePs;
-		// 1.11.0: DBLE off at cuts: this frame's state, and DBLE off already on the m_dcLead frames before
+		// 2.169.0: DBLE off at cuts: this frame's state, and DBLE off already on the m_dcLead frames before
 		// the one that started the window (m_snapCount: the snaps queued before this one)
 		sn.dbleOff = m_dcHold;
-		sn.ddOff = m_ddOff;   // 1.12.0
+		sn.ddOff = m_ddOff;   // 2.171.0
+		sn.avg = m_avgUsed;   // 2.242.0
 		if (m_dcTrig) {
 			for (int k = 1; k <= m_dcLead && k <= m_snapCount; k++)
 				m_snap[(m_snapHead + kMaxLead + 1 - k) % (kMaxLead + 1)].dbleOff = true;
@@ -1661,7 +1731,7 @@ public:
 		m_nNew = 0;
 	}
 
-	// 1.15.0: the snapshot j frames after the shown one (false when it isn't there yet): its DBLE states, for the
+	// 2.238.0: the snapshot j frames after the shown one (false when it isn't there yet): its DBLE states, for the
 	// player's switches sent ahead
 	bool SnapAhead(int j, bool& ddOff, bool& dbleOff) const
 	{
@@ -1871,6 +1941,7 @@ public:
 		cb.rampKnee = sn.rampKnee;
 		cb.rampPeak = sn.rampPeak;
 		cb.rampKeep = sn.rampKeep;
+		cb.irisGain = bypass ? 1.0f : m_irisGain;   // 2.177.0
 		cb.dpGain = 1.0f;
 		if (MeasuredMode()) {
 			// Titan Noir Max / Valerion Max: the measured model replaces the Guard and Hot spot rules.
@@ -1880,15 +1951,17 @@ public:
 			cb.anchor = 0.0f;
 		}
 		if (m_dpLift && !bypass) {
-			// EBL+ has the laser dimmed: the picture times 1 / C (in signal, as DBLE lifts), and above the
+			// 2.240.0: DBLE+ has the laser dimmed: the picture times 1 / C (in signal, as DBLE lifts), and above the
 			// knee (75% of C) a roll-off so the frame's brightest pixel lands at C instead of clipping; ClipGuard's own
-			// squeeze for DBLE is not used on these frames
+			// squeeze for DBLE and the iris lift are not used on these frames
 			cb.ceil = 1.0f; cb.spotOn = 0.0f; cb.gradeOn = 0.0f; cb.anchor = 0.0f;
-			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 1.16.2: the knee m_dpK of C (was 75%)
+			cb.irisGain = 1.0f;
+			cb.rampCeil = m_dpC; cb.rampKnee = m_dpK * m_dpC; cb.rampPeak = m_dpP; cb.rampKeep = 2.0f;   // 2.244.23: the knee m_dpK of C (was 75%)
 			cb.dpGain = 1.0f / m_dpC;
 			if (m_dpArea) {
-				cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi; cb.dpFlat = m_dpFlat;   // 1.19.0
-				// 1.17.2: fade the per-area lift out when the whole scene is essentially black (its full-lift point m_dpHi
+				cb.dpArea = m_dpAi ? 2.0f : 1.0f; cb.dpLo = m_dpLo; cb.dpHi = m_dpHi;   // 2.244.2
+				cb.dpFlat = m_dpFlat;   // 2.252.0
+				// 2.249.2: fade the per-area lift out when the whole scene is essentially black (its full-lift point m_dpHi
 				// is itself at the near-black noise floor), so near-black grain / dither isn't amplified into moving static.
 				// From the F11 logs the collapse sits at hi <= 1.4% signal while real dark scenes start at hi >= 4.1%, so
 				// fade dpGain -> 1 (no lift) over 1.5%..4.0% of signal (m_dpHi is 2.4*log2(signal): -14.5414..-11.1453).
@@ -1916,8 +1989,8 @@ public:
 	{
 		ID3D11ShaderResourceView* nul = nullptr;
 		m_pContext->PSSetShaderResources(2, 1, &nul);
-		m_pContext->PSSetShaderResources(3, 1, &nul);   // EBL+'s areas
-		m_pContext->PSSetShaderResources(4, 1, &nul);
+		m_pContext->PSSetShaderResources(3, 1, &nul);   // 2.244.2: DBLE+'s areas
+		m_pContext->PSSetShaderResources(4, 1, &nul);   // 2.244.21
 		m_pContext->PSSetShaderResources(5, 1, &nul);
 		m_pContext->PSSetShaderResources(6, 1, &nul);
 	}
@@ -1971,34 +2044,52 @@ public:
 	// ---- overlay -------------------------------------------------------------------
 
 	int Upscaler() const { return m_s.upscaler; }
-	bool TemporalDither() const { return m_s.dither == 1; }
-	int OutGamma() const { return m_s.outGamma; }   // 0.9.3
-	int OutRange() const { return m_s.outRange; }   // 0.9.3
-	int DepthDetail() const { return m_s.depthDetail; }   // 0.9.3: ClipBee
-	// ClipBit and the load, as the player / renderer set them
+	bool Ssr() const { return m_s.ssr; }
+	bool Fel() const { return m_s.fel; }   // 2.87.0 (Test only)
+	int OutGamma() const { return m_s.outGamma; }
+	int OutRange() const { return m_s.outRange; }   // 2.92.0
+	int DepthDetail() const { return m_s.depthDetail; }   // 2.93.0
+	// 2.108.0: Detail and Grain (low-bitrate films) as the player set them, for the log
 	int m_bitDetail = 0, m_bitGrain = 0, m_cbState = 0, m_cbKbps = 0, m_cbMode = 0;
+	// 2.112.0: load, one sample a second (the last 30 kept for the log), and what the banner's
+	// OUTPUT column used to show from the lens down
 	struct LoadS { int gpu, cpu; float ms, limit; };
 	LoadS m_loadS[30] = {}; int m_loadN = 0, m_loadW = 0;
 	std::wstring m_outDetail;
 	void SetLoad(int gpu, int cpu, float ms, float limit) { m_loadS[m_loadW] = { gpu, cpu, ms, limit }; m_loadW = (m_loadW + 1) % 30; if (m_loadN < 30) m_loadN++; }
 	void SetOutputDetail(const std::wstring& s) { m_outDetail = s; }
-	std::wstring m_flLine;   // 1.2.3: frame lock and RIFE, for the log
+	std::wstring m_flLine;   // 2.136.0: frame lock, for the log
 	void SetFrameLockLine(const std::wstring& s) { m_flLine = s; }
-	// 1.7.1: RIFE's cut check: frame pairs that differ 4% or more (0 cut, 1 quick, 2 near), for the log
-	struct RifeDiffRec { LONGLONG at; float pct; int kind; };
+	// 2.136.2: frame lock, each film frame's refresh (when it is shown) and when its Present
+	// returned, last 30 s, written as "#P," lines. Event 0 steady, 1 hold, 2 shift, 3 (re)start.
+	struct PresRec { LONGLONG at, tgt; int ev; };
+	static constexpr int kPresRecs = 4096;
+	PresRec m_pres[kPresRecs] = {};
+	int m_presHead = 0, m_presCount = 0;
+	// 2.161.1: RIFE's cut check: frame pairs that differ 4% or more (cut = 10%+, near = blended)
+	struct RifeDiffRec { LONGLONG at; float pct; int kind; };   // 2.161.2: 0 cut, 1 quick, 2 near
 	static constexpr int kRifeDiffRecs = 512;
 	RifeDiffRec m_rdRecs[kRifeDiffRecs] = {};
 	int m_rdHead = 0, m_rdCount = 0;
 	void AddRifeDiff(LONGLONG at, float pct, int kind)
 	{
+		CAutoLock lk(&m_timeLock);
 		m_rdRecs[m_rdHead] = { at, pct, kind };
 		m_rdHead = (m_rdHead + 1) % kRifeDiffRecs;
 		m_rdCount = std::min(m_rdCount + 1, kRifeDiffRecs);
 	}
+	void AddPresent(LONGLONG at, LONGLONG tgt, int ev)
+	{
+		CAutoLock lk(&m_timeLock);
+		m_pres[m_presHead] = { at, tgt, ev };
+		m_presHead = (m_presHead + 1) % kPresRecs;
+		m_presCount = std::min(m_presCount + 1, kPresRecs);
+	}
 	void SetBitrateHelp(int detail, int grain, int state, int kbps, int mode) { m_bitDetail = detail; m_bitGrain = grain; m_cbState = state; m_cbKbps = kbps; m_cbMode = mode; }
 	int DepthEdges() const { return m_s.depthEdges; }
 	int DepthWide() const { return m_s.depthWide; }
-	int DepthView() const { return m_s.depthView; }
+	int DepthView() const { return m_s.depthView; }   // 2.88.1
+	bool TemporalDither() const { return m_s.dither == 1; }
 
 	bool OverlayVisible() const
 	{
@@ -2009,7 +2100,8 @@ public:
 
 	float BottomBarFrac() const { return m_bottomBarFrac; }
 	// Top letterbox bar, fraction of the video height (0 when unknown).
-	float TextPct() const { return m_textPct; }   // share of the highlights that read as text / credits (%)
+	float TextPct() const { return m_textPct; }   // 2.106.0: share of the highlights that read as text / credits (%)
+	// 2.105.2: the picture's rows in the last measurement (for the lens's scope check) and how bright it is
 	bool ContentRows(int& y0, int& y1, int& rows, float& pic) const { y0 = m_by0; y1 = m_by1; rows = (int)m_cy; pic = m_picture; return m_haveMeasure && m_by0 <= m_by1; }
 	float TopBarFrac() const { return (m_haveMeasure && m_by0 <= m_by1) ? (float)m_by0 / (float)m_cy : 0.0f; }
 	// The bars around the largest picture area seen so far, for placing the
@@ -2033,7 +2125,7 @@ public:
 		static int have = -1;   // -1 = not checked yet
 		if (have < 0) {
 			have = 0;
-			{	// 1.12.0: Inter shipped with the player (fonts folder beside the filters folder, or beside this module): loaded for this process only
+			{	// 2.175.0: Inter shipped with the player (fonts folder beside the filters folder, or beside this module): loaded for this process only
 				static int anchor = 0;
 				HMODULE hm = nullptr;
 				wchar_t path[MAX_PATH] = {};
@@ -2079,27 +2171,63 @@ public:
 			&& SUCCEEDED(m_FontB.CreateFontBitmap(family, h * 3, D3DFONT_BOLD))
 			&& SUCCEEDED(m_FontL.CreateFontBitmap(family, h * 31 / 20, 0))
 			&& SUCCEEDED(m_FontG.CreateFontBitmap(family, h * 13 / 10, D3DFONT_BOLD))
-			&& SUCCEEDED(m_FontL2.CreateFontBitmap(family, h * 5 / 4, 0))              // 0.9.1: banner details 25% over the menu text
+			&& SUCCEEDED(m_FontL2.CreateFontBitmap(family, h * 5 / 4, 0))              // 2.86.1: banner details 25% over the menu text
 			&& SUCCEEDED(m_FontG2.CreateFontBitmap(family, h, D3DFONT_BOLD))) {
 			m_fontH = h;
 		}
 	}
 	UINT FontH() const { return m_fontH; }
+	// 2.263.0: the Cockpit banner's own fonts, sized by its unit cu (the banner's width / 170.7, at most the menu's text height):
+	// [0] title and dial numbers 6 cu, [1] 4 cu, [2] 2.75 cu, [3] 2 cu, [4] 1.7 cu, all bold in Bahnschrift (Windows' own DIN-like
+	// font, when it is there; else the menu's family); [5] 2 cu plain in the menu's family
+	static const wchar_t* CockpitFamily()
+	{
+		static int have = -1;
+		if (have < 0) {
+			wchar_t w[MAX_PATH] = {};
+			have = GetWindowsDirectoryW(w, MAX_PATH) > 0 && GetFileAttributesW((std::wstring(w) + L"\\Fonts\\bahnschrift.ttf").c_str()) != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+		}
+		return have == 1 ? L"Bahnschrift" : FontFamily();
+	}
+	void EnsureCockpitFont(int cu)
+	{
+		cu = std::max(8, cu);
+		if ((UINT)cu == m_fontCk || (UINT)cu == m_fontCkTried) return;
+		m_fontCkTried = (UINT)cu;
+		m_fontCk = 0;
+		const wchar_t* d = CockpitFamily();
+		if (SUCCEEDED(m_FontC[0].CreateFontBitmap(d, cu * 6, D3DFONT_BOLD))
+			&& SUCCEEDED(m_FontC[1].CreateFontBitmap(d, cu * 4, D3DFONT_BOLD))
+			&& SUCCEEDED(m_FontC[2].CreateFontBitmap(d, cu * 11 / 4, D3DFONT_BOLD))
+			&& SUCCEEDED(m_FontC[3].CreateFontBitmap(d, cu * 2, D3DFONT_BOLD))
+			&& SUCCEEDED(m_FontC[4].CreateFontBitmap(d, cu * 17 / 10, D3DFONT_BOLD))
+			&& SUCCEEDED(m_FontC[5].CreateFontBitmap(FontFamily(), cu * 2, 0))
+			&& SUCCEEDED(m_FontC[6].CreateFontBitmap(FontFamily(), cu * 31 / 20, 0))) {   // 2.264.0: the tiles' lines
+			m_fontCk = (UINT)cu;
+			m_fontCkTried = 0;
+		}
+	}
+	bool CockpitFontOk(int cu) const { return m_fontCk != 0 && m_fontCk == (UINT)std::max(8, cu); }
+	CD3D11Font& FontC(int i) { return m_FontC[i]; }
 	CD3D11Font& FontS() { return m_FontS; }
 	CD3D11Font& FontT() { return m_FontT; }
+	CD3D11Font& FontL2() { return m_FontL2; }   // 2.86.1
+	CD3D11Font& FontG2() { return m_FontG2; }
 	CD3D11Font& FontB() { return m_FontB; }
 	CD3D11Font& FontHd() { return m_FontH; }
 	CD3D11Font& FontL() { return m_FontL; }
 	CD3D11Font& FontG() { return m_FontG; }
-	CD3D11Font& FontL2() { return m_FontL2; }   // 0.9.1
-	CD3D11Font& FontG2() { return m_FontG2; }
 
 	// ---- info banner (F6) --------------------------------------------------------
 	bool InfoVisible() const { return m_s.infoOn; }
+	bool InfoMore() const { return m_s.infoMore; }   // 2.264.0: F6 a second time: the Cockpit banner with its detail tiles
 	// The graphics card's load in % as Windows reports it (Task Manager's 3D
 	// figure), read by ClipGuard.exe while the banner shows; -1 = not known.
 	float GpuLoad() const { return (ExeAlive() && m_pShared->gpuLoad >= 1.0f) ? m_pShared->gpuLoad - 1.0f : -1.0f; }
-	const wchar_t* VersionText() const { return L"1.3.0"; }
+	// 2.264.0: the player's own version, as it tells it (ViewShared.ver; SetVersion from ReadView). Was a text typed in here, last at
+	// 2.168.5, shown on the banner, in the menu and in the log's head. None told: no number.
+	const wchar_t* VersionText() const { return m_verText; }
+	void SetVersion(int v) { if (v == m_verNum) return; m_verNum = v; if (v > 0) swprintf_s(m_verText, L"%d.%d.%d", v / 1000000, (v / 1000) % 1000, v % 1000); else m_verText[0] = 0; }
 	bool Measured() const { return m_haveMeasure && !m_outputPQ; }
 	bool FixOn() const { return m_s.enabled && !m_outputPQ; }
 	float PicturePct() const { return m_picture; }
@@ -2131,6 +2259,13 @@ public:
 	// A new file: forget the picture shape remembered from the last one, so
 	// the menu and banner land inside the new picture at once (2.42.1).
 	void AreaReset() { AreaClear(); }
+	// 2.139.0: 3D film found from the picture: 0 none (yet), 1 side-by-side, 2 top-and-bottom
+	int S3dMode() const { return m_s3dMode; }
+	bool FromCapture() const { return m_s.laSource == 1 || m_s.laSource == 2; }
+	void S3dReset() { m_s3dMode = 0; m_s3dVotesS = m_s3dVotesT = 0; m_s3dSbs = m_s3dTab = -2.0f; }
+	float S3dSbs() const { return m_s3dSbs; }
+	float S3dTab() const { return m_s3dTab; }
+	int S3dVotes() const { return std::max(m_s3dVotesS, m_s3dVotesT); }
 	bool PictureArea(float& wFrac, float& hFrac) const
 	{
 		if (m_stickY0 > m_stickY1 || m_stickX0 > m_stickX1 || !m_cx || !m_cy) return false;
@@ -2150,13 +2285,13 @@ public:
 	{
 		OvModel m;
 		m.title = m_s.plus ? L"ClipGuard+" : L"ClipGuard";
-		m.version = m_s.testBuild ? L"1.2.2 Test" : L"1.2.2";
+		m.version = std::wstring(m_verText) + (m_s.testBuild ? (m_verText[0] ? L" Test" : L"Test") : L"");   // 2.264.0
 		const auto vals = Lines();
 		static const wchar_t* names[kRows] = { L"Guard", L"Strength", L"Guard shape", L"Guard starts", L"Full effect", L"Highlight start", L"Color protect", L"Text skip", L"Hot spot", L"Hot spot below", L"Hot spot mask", L"Graded spot", L"Dim fire as hot spot", L"Grid", L"Look-ahead", L"Upscaler", L"Dither", L"Projector", L"LUT", L"View", L"Overlay", L"Restart & update" };
 		int vis = 0;   // ClipGuard (not +) has no Upscaler row: menu rows are counted without it
 		for (int i = 0; i < kRows; i++) {
 			if (i == kRowUpscaler && !m_s.plus) continue;
-			if (i == kRowLut) continue;   // 1.1.0
+			if (i == kRowLut) continue;   // 2.124.0
 			if (i == 0) m.rows.push_back({ true, L"GUARD", L"", false, 2 });
 			if (i == 8) m.rows.push_back({ true, L"SPOTS", L"", false, 2 });
 			if (i == 13) m.rows.push_back({ true, L"DISPLAY", L"", false, 2 });
@@ -2229,13 +2364,13 @@ public:
 		{
 			// 2.68.0: the player says whose look-ahead this is (Media Player / Video Processor).
 			const wchar_t* who = m_s.laSource == 1 ? L" (Kaleidescape)" : m_s.laSource == 2 ? L" (Video Processor)" : m_s.laSource == 3 ? L" (Media Player)" : L"";
-			if (m_s.lookAhead >= 48) swprintf_s(v[14], L"48 frames%ls", who);   // 1.16.0
-			else if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 1.8.0
+			if (m_s.lookAhead >= 48) swprintf_s(v[14], L"48 frames%ls", who);   // 2.240.3
+			else if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 2.167.0
 			else if (m_s.lookAhead >= kHPFrames) swprintf_s(v[14], L"High Performance%ls", who);
 			else if (m_s.lookAhead > 0) swprintf_s(v[14], L"%d frames%ls", m_s.lookAhead, who);
 			else swprintf_s(v[14], L"Off%ls", who);
 		}
-		swprintf_s(v[15], L"%ls", m_s.upscaler == 1 ? L"FSRCNNX" : L"Normal");
+		swprintf_s(v[15], L"%ls", m_s.upscaler == 2 ? L"ArtCNN C4F32" : m_s.upscaler == 1 ? L"FSRCNNX" : L"Normal");
 		swprintf_s(v[16], L"%ls", m_s.dither == 1 ? L"Temporal" : L"Static");
 		swprintf_s(v[17], L"%ls", ProjectorName());
 		swprintf_s(v[18], L"%ls", m_s.lut == 1 ? L"Titan" : (m_s.lut == 2 ? L"Valerion" : L"None"));
@@ -2336,7 +2471,13 @@ public:
 		if (!ExeAlive()) return L"";
 		const int st = (int)m_pShared->logState;
 		if (st <= 0 || (DWORD)(GetTickCount() - m_pShared->logStateTick) > 10000) return L"";
-		if (st == 4) return L"Log: could not be saved";
+		// 2.45.1: sending and sent are shown again (asked for, so a second F11
+		// is not pressed while the first log is still being sent).
+		if (st == 2) return L"Log: sending...";
+		if (st == 3) return L"Log sent";
+		if (st == 5) return L"Log: saved, not sent (no GitHub token in clipguard.ini)";
+		if (st == 4) return L"Log: saved, sending failed (kept in %LOCALAPPDATA%\\ClipGuard\\logs)";
+		if (st == 7) return L"Log: could not be saved";   // the public edition (it only saves; nothing is sent)
 		return L"";
 	}
 	bool HasLogNote() const { return !LogNote().empty(); }
@@ -2386,7 +2527,7 @@ private:
 		// What was put on screen with this row: the state of the frame
 		// Look-ahead - 2 frames earlier (its patches, Guard amount, graded map).
 		float shFix, shGrade, warm, warmCore, warmLow, fireSize;
-		float laser, rampCeil, dbleP;
+		float laser, rampCeil, dbleP, srcClip;   // srcClip: 2.103.0
 		int fires;
 		int nSh;
 		float sh[kMaxTracks][3];
@@ -2394,6 +2535,23 @@ private:
 	static constexpr int kLogRecs = 4096;   // 30 s at up to ~120 frames a second
 	std::vector<LogRec> m_log;
 	int m_logHead = 0, m_logCount = 0;
+	// 2.128.7: Video Processor, each frame's stage times when it was presented (ms),
+	// written under the log as "#T," lines.
+	struct TimeRec { LONGLONG at; float cap, fwd, wait, draw; };
+	static constexpr int kTimeRecs = 4096;
+	TimeRec m_time[kTimeRecs] = {};
+	int m_timeHead = 0, m_timeCount = 0;
+	CCritSec m_timeLock;
+public:
+	void AddTiming(double cap, double fwd, double wait, double draw)
+	{
+		LARGE_INTEGER q; QueryPerformanceCounter(&q);
+		CAutoLock lk(&m_timeLock);
+		m_time[m_timeHead] = { q.QuadPart, (float)cap, (float)fwd, (float)wait, (float)draw };
+		m_timeHead = (m_timeHead + 1) % kTimeRecs;
+		m_timeCount = std::min(m_timeCount + 1, kTimeRecs);
+	}
+private:
 	uint32_t m_logSeen = 0, m_logWant = 0;
 	LogSpot m_logSpot[kLogSpots] = {};
 	int m_logSpotN = 0;
@@ -2424,7 +2582,7 @@ private:
 		}
 		{
 			const Snap& sn = ShownSnap();
-			r.laser = m_rampL; r.rampCeil = sn.rampCeil; r.dbleP = m_dbleP;
+			r.laser = m_rampL; r.rampCeil = sn.rampCeil; r.dbleP = m_dbleP; r.srcClip = m_srcClipNow;
 			r.fires = m_fireSpots; r.warm = m_warmMax; r.warmCore = m_warmCore; r.warmLow = m_warmLow; r.fireSize = m_fireSize;
 			r.shFix = ShownSmooth();
 			r.shGrade = m_shownGradeMax;
@@ -2445,10 +2603,12 @@ private:
 	{
 		FILE* f = nullptr;
 		if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return;
-		fprintf(f, "# ClipGuard 2.60.0 log, last 30 s\n");
+		fprintf(f, "# ClipGuard %ls log, last 30 s\n", VersionText());   // 2.117.1: was a fixed "2.60.0"
 		fprintf(f, "# settings: fix=%d strength=%.2f fixStarts=%.1f fullEffect=%.1f highlightStart=%.2f colorProtect=%.2f textSkip=%.0f hotSpot=%.2f hotSpotBelow=%.1f fixShape=%d gradedSpot=%.2f hotSpotMask=%d dimFire=%d grid=%d lookAhead=%d view=%d upscaler=%d plus=%d kscape=%d dither=%d projector=%d lut=%d\n",
 			m_s.enabled ? 1 : 0, m_s.strength, m_s.triggerPct, m_s.fullPct, m_s.knee, m_s.colorProtect, m_s.textSkipPct,
 			m_s.hotSpot, m_s.hotBelow, m_s.fixShape, m_s.gradedSpot, m_s.spotMask, m_s.dimFire ? 1 : 0, m_s.grid, m_s.lookAhead, m_s.view, m_s.upscaler, m_s.plus ? 1 : 0, m_s.kscape ? 1 : 0, m_s.dither, m_s.projector, m_s.lut);
+		// 2.139.0: the 3D check (Auto): 1 side-by-side, 2 top-and-bottom; halves' match of the last checked frame
+		fprintf(f, "# 3d: found=%d sbs=%.2f tab=%.2f votes=%d/%d capture=%d\n", m_s3dMode, m_s3dSbs, m_s3dTab, S3dVotes(), kS3dVotes, FromCapture() ? 1 : 0);
 		{
 			// 2.48.3: the calibration LUT as the renderer has it.
 			const int ls = LutState();
@@ -2457,21 +2617,25 @@ private:
 			WideCharToMultiByte(CP_UTF8, 0, m_lutDesc.c_str(), -1, desc, (int)sizeof(desc), nullptr, nullptr);
 			fprintf(f, "# lut: %s%s%s\n", st, desc[0] && ls != 0 ? " - " : "", ls != 0 ? desc : "");
 		}
-		if (!m_flLine.empty()) {   // 1.2.3
-			std::string fl; for (wchar_t ch : m_flLine) fl += (ch < 128) ? (char)ch : '?';
-			fprintf(f, "# frame lock: %s\n", fl.c_str());
-		}
-		{   // 1.7.1: RIFE's cut check, the last 30 s: frame pairs that differ 4% or more. at = s before now,
-			// when RIFE ran (the frame shows about the look-ahead later)
-			LARGE_INTEGER q, fq; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
-			const double k = fq.QuadPart > 0 ? 1.0 / (double)fq.QuadPart : 0.0;
-			bool head = false;   // (no lock: a record read while written only misprints one log line)
-			for (int i = 0; i < m_rdCount; i++) {
-				const RifeDiffRec& r = m_rdRecs[(m_rdHead - m_rdCount + i + kRifeDiffRecs) % kRifeDiffRecs];
-				const double ago = (q.QuadPart - r.at) * k;
-				if (ago > 30.0) continue;
-				if (!head) { fprintf(f, "# rife cut check: #R,at_s,diff_pct,kind (cut >= 10%%, quick = 6%%+ and twice the pair before, both shown as the earlier frame; near 4-10%% = blended)\n"); head = true; }
-				fprintf(f, "#R,%.2f,%.1f,%s\n", -ago, r.pct, r.kind == 0 ? "cut" : (r.kind == 1 ? "quick" : "near"));
+		fprintf(f, "# picture: clipbee detail=%d edges=%d depth=%d  clipbit=%s setting=%d detail=%d grain=%d bitrate=%.1fMbps\n",
+			m_s.depthDetail, m_s.depthEdges, m_s.depthWide, m_cbState == 2 ? "on-this-film" : (m_cbState == 1 ? "on" : "off"),
+			m_cbMode, m_bitDetail, m_bitGrain, m_cbKbps / 1000.0);   // 2.108.0 / 2.109.0
+		{   // 2.112.0
+			int gs = 0, gn = 0, gm = 0, cs = 0, cn = 0, cm = 0, mn = 0; float ms = 0, mm = 0, lim = 0;
+			for (int i = 0; i < m_loadN; i++) {
+				const LoadS& l = m_loadS[i];
+				if (l.gpu >= 0) { gs += l.gpu; gn++; gm = std::max(gm, l.gpu); }
+				if (l.cpu >= 0) { cs += l.cpu; cn++; cm = std::max(cm, l.cpu); }
+				if (l.ms >= 0) { ms += l.ms; mn++; mm = std::max(mm, l.ms); }
+				if (l.limit > 0) lim = l.limit;
+			}
+			fprintf(f, "# load (last %d s): gpu avg=%d%% max=%d%%  cpu avg=%d%% max=%d%%  render avg=%.1fms max=%.1fms of %.1fms\n",
+				m_loadN, gn ? gs / gn : -1, gn ? gm : -1, cn ? cs / cn : -1, cn ? cm : -1, mn ? ms / mn : -1.0f, mn ? mm : -1.0f, lim);
+			std::string od; for (wchar_t c : m_outDetail) od += (c < 128) ? (char)c : (c == 0x00d7 ? 'x' : '?');
+			fprintf(f, "# output: %s\n", od.c_str());
+			if (!m_flLine.empty()) {
+				std::string fl; for (wchar_t ch : m_flLine) fl += (ch < 128) ? (char)ch : '?';
+				fprintf(f, "# frame lock: %s\n", fl.c_str());   // 2.136.0
 			}
 		}
 		fprintf(f, "# limits: ring %.2f-%.2f flat %.2f-%.2f (or peak %.2f-%.2f) hot spot full up to %.2f x Hot spot below, release after %d frames\n", kHotRingFull, kHotLitRing, kHotFlatMin, kHotFlatFull, kBrightStart, kBrightFull, kHotBelowFull, kReleaseFrames);
@@ -2491,7 +2655,7 @@ private:
 		// warm_core: that light's core; warm_low: the palest glow among the
 		// lights reading 0.20 or warmer (-1 = none).
 		fprintf(f, ",fires,warm,warm_core,warm_low,fire_size");
-		fprintf(f, ",laser,ramp_ceil,dble_p");   // 2.46.0: Projector Titan Noir Max: modelled laser (0-1) and the squeeze's signal ceiling (1 = none)
+		fprintf(f, ",laser,ramp_ceil,dble_p,source_clip");   // 2.103.0: source_clip: share of the picture flat at the frame's peak (0 = none)   // 2.46.0: Projector Titan Noir Max: modelled laser (0-1) and the squeeze's signal ceiling (1 = none)
 		fprintf(f, "\n");
 		const double now = NowMs();
 		for (int k = m_logCount; k >= 1; k--) {
@@ -2526,8 +2690,54 @@ private:
 				else fprintf(f, ",,,");
 			}
 			fprintf(f, ",%d,%.2f,%.2f,%.2f,%.4f", r.fires, r.warm, r.warmCore, r.warmLow, r.fireSize);
-			fprintf(f, ",%.3f,%.3f,%.3f", r.laser, r.rampCeil, r.dbleP);
+			fprintf(f, ",%.3f,%.3f,%.3f,%.4f", r.laser, r.rampCeil, r.dbleP, r.srcClip);
 			fprintf(f, "\n");
+		}
+		{
+			// 2.128.7: Video Processor frame timing, last 30 s: presented at (s before now),
+			// gap since the previous frame, capture, queue, wait, draw (ms).
+			LARGE_INTEGER q, fq; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
+			const double k = fq.QuadPart > 0 ? 1.0 / (double)fq.QuadPart : 0.0;
+			CAutoLock lk(&m_timeLock);
+			if (m_timeCount > 0) {
+				fprintf(f, "# timing: #T,t_s,gap_ms,capture,queue,wait,draw\n");
+				LONGLONG prev = 0;
+				for (int i = 0; i < m_timeCount; i++) {
+					const TimeRec& t = m_time[(m_timeHead - m_timeCount + i + kTimeRecs) % kTimeRecs];
+					const double ago = (q.QuadPart - t.at) * k;
+					if (ago <= 30.0)
+						fprintf(f, "#T,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f\n", -ago, prev ? (t.at - prev) * k * 1000.0 : 0.0,
+							t.cap, t.fwd, t.wait, t.draw);
+					prev = t.at;
+				}
+			}
+			// 2.136.2: frame lock (file playback): shown = the refresh the frame was aimed at (s
+			// before now), gap = since the previous frame's (ms), margin = how long before that
+			// refresh its Present returned (ms; below 0: it missed it), event (see AddPresent).
+			if (m_presCount > 0) {
+				fprintf(f, "# present: #P,shown_s,gap_ms,margin_ms,event\n");
+				LONGLONG prevT = 0;
+				for (int i = 0; i < m_presCount; i++) {
+					const PresRec& r = m_pres[(m_presHead - m_presCount + i + kPresRecs) % kPresRecs];
+					const double ago = (q.QuadPart - r.tgt) * k;
+					if (ago <= 30.0)
+						fprintf(f, "#P,%.4f,%.2f,%.2f,%d\n", -ago, prevT ? (r.tgt - prevT) * k * 1000.0 : 0.0, (r.tgt - r.at) * k * 1000.0, r.ev);
+					prevT = r.tgt;
+				}
+			}
+			// 2.161.1: RIFE's cut check, the last 30 s: frame pairs that differ 4% or more. cut = 10% or
+			// more (the earlier frame shown again), near = under 10% (blended). at = s before now, when
+			// RIFE ran (the frame shows about the look-ahead later)
+			if (m_rdCount > 0) {
+				bool head = false;
+				for (int i = 0; i < m_rdCount; i++) {
+					const RifeDiffRec& r = m_rdRecs[(m_rdHead - m_rdCount + i + kRifeDiffRecs) % kRifeDiffRecs];
+					const double ago = (q.QuadPart - r.at) * k;
+					if (ago > 30.0) continue;
+					if (!head) { fprintf(f, "# rife cut check: #R,at_s,diff_pct,kind (cut >= 10%%, quick = 6%%+ and twice the pair before, both shown as the earlier frame; near 4-10%% = blended)\n"); head = true; }
+					fprintf(f, "#R,%.2f,%.1f,%s\n", -ago, r.pct, r.kind == 0 ? "cut" : (r.kind == 1 ? "quick" : "near"));
+				}
+			}
 		}
 		fclose(f);
 	}
@@ -2601,7 +2811,7 @@ private:
 		if (v <= 6) return 6;
 		if (v <= 12) return 12; // High Performance
 		if (v <= 24) return 24; // 2.167.0: Ultra High Performance (the hold; ClipGuard's method stays at 12)
-		return 48;
+		return 48;              // 2.240.4: 48 frames
 	}
 
 	static double NowMs()
@@ -2714,6 +2924,42 @@ private:
 		while (y1 >= 0 && !rowHas[y1]) y1--;
 		while (x0 < cxN && !colHas[x0]) x0++;
 		while (x1 >= 0 && !colHas[x1]) x1--;
+		// 2.139.0: 3D films (side-by-side / top-and-bottom) found from the picture: the two
+		// halves of the picture area match, shifted only a little sideways (the two eyes).
+		// Bright frames with detail only; about 2 s of them decide, for the rest of the film.
+		if (m_s3dMode == 0 && x1 - x0 >= 31 && y1 - y0 >= 15) {
+			auto ncc = [&](int ax, int ay, int bx, int by, int w, int h) {
+				const int ms = 3;   // sideways shift allowed (cells), for the eyes' parallax
+				float best = -2.0f;
+				for (int sh = -ms; sh <= ms; sh++) {
+					double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0;
+					int n = 0;
+					for (int y = 0; y < h; y++) {
+						for (int x = ms; x < w - ms; x++) {
+							const double a = cell((UINT)(ax + x), (UINT)(ay + y), 0);
+							const double b = cell((UINT)(bx + x + sh), (UINT)(by + y), 0);
+							sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
+						}
+					}
+					if (n < 64) continue;
+					const double ma = sa / n, mb = sb / n;
+					const double va = saa / n - ma * ma, vb = sbb / n - mb * mb;
+					if (va < 4e-5 || vb < 4e-5) continue;   // flat: tells nothing
+					best = std::max(best, (float)((sab / n - ma * mb) / std::sqrt(va * vb)));
+				}
+				return best;
+			};
+			const int W = x1 - x0 + 1, H = y1 - y0 + 1;
+			const float sbs = ncc(x0, y0, x0 + W / 2, y0, W / 2, H);
+			const float tab = ncc(x0, y0, x0, y0 + H / 2, W, H / 2);
+			m_s3dSbs = sbs; m_s3dTab = tab;
+			if (sbs > -1.5f || tab > -1.5f) {   // a frame with detail
+				if (sbs >= kS3dMatch && sbs > tab + 0.05f) m_s3dVotesS++; else m_s3dVotesS = std::max(0, m_s3dVotesS - 2);
+				if (tab >= kS3dMatch && tab > sbs + 0.05f) m_s3dVotesT++; else m_s3dVotesT = std::max(0, m_s3dVotesT - 2);
+				if (m_s3dVotesS >= kS3dVotes) m_s3dMode = 1;
+				else if (m_s3dVotesT >= kS3dVotes) m_s3dMode = 2;
+			}
+		}
 
 		double sum = 0.0;
 		double textSamples = 0.0, brightSamples = 0.0;
@@ -2781,7 +3027,7 @@ private:
 			}
 			return nm;
 		};
-		// 1.19.0: Ignore subtitles: DBLE's level (nearPeak, whiteArea) leaves out the bars and the bottom 14% of the picture, the same part
+		// 2.253.0: Ignore subtitles: DBLE's level (nearPeak, whiteArea) leaves out the bars and the bottom 14% of the picture, the same part
 		// as the renderer's own measure; those cells count as black. Nothing else here changes.
 		int ky0 = -1000000, ky1 = 1000000;   // all rows (Ignore subtitles off)
 		if (m_subIgnore) {
@@ -3148,6 +3394,36 @@ private:
 		} else {
 			m_bottomBarFrac = 0.0f; // black frame: no picture to measure
 		}
+		{
+			// 2.103.0 (read before the staging copy is unmapped): source clipping: the frame's brightest level is a flat plateau. Cells
+			// whose peak is within 0.01 of the frame's peak and that are nearly all flat at it
+			// (56 of 64 samples), covering 0.3% of the picture or more, and outnumbering the
+			// cells just below the peak (a real highlight falls off; a clipped one piles up).
+			float plateau = 0.0f;
+			int atTop = 0, below = 0;
+			if (framePeak >= 0.5f && y0 <= y1 && x0 <= x1) {
+				for (int y = y0; y <= y1; y++) {
+					for (int x = x0; x <= x1; x++) {
+						const float pk = cell(x, y, 1);
+						if (pk >= framePeak - 0.01f) {
+							const float fl = flatN(x, y);
+							if (fl >= 56.0f) { atTop++; plateau += fl / 64.0f; }
+						} else if (pk >= framePeak - 0.06f) {
+							below++;
+						}
+					}
+				}
+			}
+			const float frac = n ? plateau / (float)n : 0.0f;
+			m_srcClipNow = (frac >= 0.003f && (float)atTop >= 1.5f * (float)below) ? frac : 0.0f;
+			const ULONGLONG now = GetTickCount64();
+			if (m_srcClipNow > 0.0f) {
+				if (now > m_srcClipUntil || m_srcClipNow > m_srcClipShown) m_srcClipShown = m_srcClipNow;
+				m_srcClipUntil = now + 2000;   // held 2 s after the last clipped frame
+			} else if (now > m_srcClipUntil) {
+				m_srcClipShown = 0.0f;
+			}
+		}
 		m_pContext->Unmap(pStaging, 0);
 
 		const float pic = n ? (float)(sum / n * 100.0) : 0.0f;
@@ -3197,10 +3473,10 @@ private:
 			if (whiteArea >= kDbleWhiteArea * (float)std::max(n, 1)) m_dbleP = std::max(m_dbleP, DbleWhiteP());
 		}
 		{
-			// 1.15.0: DBLE High's level by area (confirmed DBLE behaviour, white patches on a dark background): under
-			// 0.05% of the screen ignored, 0.1% pulls the laser about 82% of the way up, 1% or more all the way (blended on
-			// the area's log); each level from the top asks for its light (signal ^ 2.15) weighted by the area at it or
-			// brighter; the highest wins, never under 20%. (The tiny pure white rule above is not used for it.)
+			// 2.234.0: DBLE High's level by area (FPGA level register, 13 Dec 2026, white patches on a dark background):
+			// under 0.05% of the screen ignored, 0.1% pulls the laser about 82% of the way up, 1% or more all the way
+			// (blended on the area's log); each level from the top asks for its light (signal ^ 2.15) weighted by the area
+			// at it or brighter; the highest wins, never under 20%. (The tiny pure white rule above is not used for it.)
 			const float F = 0.20f, N = (float)std::max(n, 1);
 			float cum = 0.0f;
 			m_dbleT = F; m_dbleA = 0.0f;
@@ -3718,7 +3994,17 @@ private:
 	{
 		if (m_pShared) { UnmapViewOfFile((void*)m_pShared); m_pShared = nullptr; }
 		if (m_hMap) { CloseHandle(m_hMap); m_hMap = nullptr; }
+		InfoMap* maps[2] = { &m_ks, &m_fi };
+		for (InfoMap* im : maps) {
+			if (im->p) { UnmapViewOfFile((void*)im->p); im->p = nullptr; }
+			if (im->h) { CloseHandle(im->h); im->h = nullptr; }
+		}
 	}
+
+public:
+	std::vector<std::wstring> KscapeLines() { return m_s.laSource == 2 ? ReadInfo(m_ks, L"Local\\ClipGuard_Kscape") : std::vector<std::wstring>(); }
+	std::vector<std::wstring> FileLines() { return m_s.laSource == 3 ? ReadInfo(m_fi, L"Local\\ClipGuard_FileInfo") : std::vector<std::wstring>(); }
+private:
 
 	bool ExeAlive() const
 	{
@@ -3759,10 +4045,23 @@ private:
 			m_s.gradedSpot  = std::clamp((float)s->gradedSpot, 0.0f, 1.0f);
 			m_s.spotMask    = std::clamp((int)s->spotMask, 0, 1);
 			m_s.dimFire     = s->dimFire != 0;
-			m_s.upscaler    = std::clamp((int)s->upscaler, 0, 1);
+			m_s.upscaler    = std::clamp((int)s->upscaler, 0, 2);
+			m_s.ssr         = s->edition == 1 && s->ssr != 0;   // 2.85.0
+			m_s.fel         = s->buildKind == 1 && s->fel != 0;   // 2.87.0: Test builds only
+			m_s.outGamma    = std::clamp((int)s->outGamma, 0, 2);   // 2.88.1
+			m_s.outRange    = std::clamp((int)s->outRange, 0, 2);   // 2.92.0
+			m_s.depthDetail = std::clamp((int)s->depthDetail, 0, 100);   // 2.93.0
+			m_s.depthEdges  = std::clamp((int)s->depthEdges, 0, 100);
+			m_s.depthWide   = std::clamp((int)s->depthWide, 0, 100);
+			m_s.depthView   = std::clamp((int)s->depthView, 0, 2);
+			{
+				const int ds = (int)s->dbleStrength, hi = ds & 0xFF, lo = (ds >> 8) & 0xFF;   // 2.101.0
+				m_s.dbleHigh = hi == 0 ? 50 : std::clamp(hi - 1, 0, 100);
+				m_s.dbleLow  = lo == 0 ? 50 : std::clamp(lo - 1, 0, 100);
+			}
 			m_s.dither      = std::clamp((int)s->dither, 0, 1);
 			m_s.projector   = (s->projector == 1 || s->projector == 3) ? (int)s->projector : 0;   // 2.60.0: 3 = Titan DBLE Low
-			m_s.lut         = 0;   // 1.1.0: the LUT row is gone; the player's Calibration LUT is used
+			m_s.lut         = 0;   // 2.124.0: ClipGuard's LUT row is gone; the player's Calibration LUT is used
 			m_s.lutOff      = s->lutOff != 0;
 			if (s->edition != 1) m_s.upscaler = 0;   // Upscaler is ClipGuard+ only
 			m_s.grid        = std::clamp((int)s->grid, 0, 1);
@@ -3770,23 +4069,18 @@ private:
 			m_s.kscape      = m_s.plus && s->kscape != 0;
 			m_s.laSource    = m_s.plus ? std::clamp((int)s->kscape, 0, 3) : 0;
 			m_s.lookAhead   = NormLookAhead((int)s->lookAhead);
-			// 1.8.0: High Performance and Ultra High Performance are open to everyone (the player limits capture to 12)
+			if (!m_s.plus) m_s.lookAhead = std::min(m_s.lookAhead, 6);   // High Performance is ClipGuard+ only
 			m_s.overlayOn   = s->overlayOn != 0;
 			m_s.infoOn      = s->infoOn != 0;
+			m_s.infoMore    = s->infoOn == 2;   // 2.264.0
 			m_s.pinned      = s->overlayPinned != 0;
 			m_s.lastKeyTick = s->lastKeyTick;
 			m_s.testBuild   = s->buildKind == 1;
-			m_s.outGamma    = std::clamp((int)s->outGamma, 0, 2);   // 0.9.3
 			m_s.selected    = std::clamp((int)s->selected, 0, kRows - 1 - (s->edition == 1 ? 0 : 1) - 1);
 			const uint32_t req = s->logRequest;
 			if (req != 0 && req != m_logSeen) {
 				m_logSeen = req;
 				m_logWant = req;
-			m_s.outRange    = std::clamp((int)s->outRange, 0, 2);   // 2.92.0
-			m_s.depthDetail = std::clamp((int)s->depthDetail, 0, 100);   // 2.93.0
-			m_s.depthEdges  = std::clamp((int)s->depthEdges, 0, 100);
-			m_s.depthWide   = std::clamp((int)s->depthWide, 0, 100);
-			m_s.depthView   = std::clamp((int)s->depthView, 0, 2);
 			}
 			return;
 		}
@@ -3815,13 +4109,19 @@ private:
 		m_s.gradedSpot = std::clamp(readf(L"GradedSpot", 0.5f), 0.0f, 1.0f);
 		m_s.spotMask   = std::clamp((int)readf(L"HotSpotMask", 1.0f), 0, 1);
 		m_s.dimFire    = readf(L"DimFire", 0.0f) > 0.5f;
-		m_s.upscaler   = std::clamp((int)readf(L"Upscaler", 0.0f), 0, 1);
+		m_s.upscaler   = std::clamp((int)readf(L"Upscaler", 0.0f), 0, 2);
+		m_s.ssr        = false;
+		m_s.fel        = false;
+		m_s.outGamma   = 0;
+		m_s.outRange   = 0;
+		m_s.depthDetail = m_s.depthEdges = m_s.depthWide = m_s.depthView = 0;   // 2.93.0
+		m_s.dbleHigh = m_s.dbleLow = 50;   // 2.101.0
 		m_s.dither     = std::clamp((int)readf(L"Dither", 0.0f), 0, 1);
 		{
 			// 2.50.0: Projector 2 (Valerion, 2.48-2.49) became Universal with the Valerion LUT.
 			const int pj = std::clamp((int)readf(L"Projector", 0.0f), 0, 3);
 			m_s.projector = (pj == 1 || pj == 3) ? pj : 0;   // 2.51.2: Valerion (2) becomes Universal (Reactive) with the Valerion LUT; 2.60.0: 3 = Titan DBLE Low
-			m_s.lut = 0;   // 1.1.0: the LUT row is gone
+			m_s.lut = 0;   // 2.124.0: the LUT row is gone
 		}
 		m_s.grid       = std::clamp((int)readf(L"Grid", 1.0f), 0, 1);
 		m_s.lookAhead  = NormLookAhead((int)readf(L"LookAhead", 4.0f));
@@ -3834,9 +4134,6 @@ private:
 		m_s.infoOn     = readf(L"Info", 0.0f) > 0.5f;
 		m_s.pinned     = m_s.overlayOn;
 		m_s.selected   = 0;
-		m_s.outGamma   = 0;
-		m_s.outRange   = 0;
-		m_s.depthDetail = m_s.depthEdges = m_s.depthWide = m_s.depthView = 0;   // 0.9.3
 	}
 
 	// Hot spot test video: the end of each 30 s part shows a row of ten 40 x 40
@@ -3897,7 +4194,13 @@ private:
 		s->hotFrac = m_hotFrac;
 		s->hotActive = m_hotActive ? m_spots : 0;
 		s->bottomBarFrac = m_bottomBarFrac;
+		s->doviEl = m_doviEl;
 	}
+public:
+	// 2.89.0: what the Dolby Vision RPU says about the enhancement layer (1 MEL, 2 FEL)
+	void SetDoviEl(int k) { if (k > m_doviEl) m_doviEl = k; }
+private:
+	int m_doviEl = 0;
 
 	ID3D11Device* m_pDevice = nullptr;
 	ID3D11DeviceContext* m_pContext = nullptr;
@@ -3914,6 +4217,10 @@ private:
 	float m_picAfter = 0.0f;
 	float m_peakAfter = 0.0f;
 	int   m_bx0 = 0, m_bx1 = -1, m_by0 = 0, m_by1 = -1;  // picture area of the last measurement
+	int   m_s3dMode = 0, m_s3dVotesS = 0, m_s3dVotesT = 0;  // 2.139.0: 3D film check (see ReadMeasurement)
+	float m_s3dSbs = -2.0f, m_s3dTab = -2.0f;               // last frame's match of the halves (-2 = no detail)
+	static constexpr float kS3dMatch = 0.92f;               // the halves match at least this well
+	static constexpr int   kS3dVotes = 48;                  // frames (about 2 s) that decide
 	int   m_stickY0 = (int)kMaxCellsY, m_stickY1 = -1;   // top and bottom rows of the stable picture area
 	int   m_stickX0 = (int)kMaxCellsX, m_stickX1 = -1;   // and its left and right columns
 	// The stable picture area (where the menu and the info banner go): the
@@ -3986,13 +4293,48 @@ private:
 	CD3D11Font m_FontH;   // small bold: headings
 	CD3D11Font m_FontL;   // info banner values
 	CD3D11Font m_FontG;   // info banner group headings (bold)
-	CD3D11Font m_FontL2;  // 0.9.1: info banner values when the large ones don't fit in one row
-	CD3D11Font m_FontG2;  // 0.9.1: and their headings
+	CD3D11Font m_FontL2;  // 2.86.1: info banner values when the large ones don't fit in one row
+	CD3D11Font m_FontG2;  // 2.86.1: and their headings
 	UINT m_fontH = 0;
+	CD3D11Font m_FontC[7];   // 2.263.0: the Cockpit banner's (EnsureCockpitFont)
+	UINT m_fontCk = 0, m_fontCkTried = 0;
+	int m_verNum = 0; wchar_t m_verText[24] = L"";   // 2.264.0
 
 	std::wstring m_iniPath;
 	HANDLE m_hMap = nullptr;
 	volatile ClipGuardShared* m_pShared = nullptr;
+	struct InfoMap { HANDLE h = nullptr; const volatile BYTE* p = nullptr; ULONGLONG openTick = 0; };
+	InfoMap m_ks, m_fi;                        // 2.84.0 / 2.86.0
+
+	static std::vector<std::wstring> ReadInfo(InfoMap& m, const wchar_t* name)
+	{
+		std::vector<std::wstring> out;
+		if (!m.p) {
+			const ULONGLONG now = GetTickCount64();
+			if (m.openTick != 0 && now - m.openTick < 2000) return out;
+			m.openTick = now;
+			HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+			if (!h) return out;
+			void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 4096);
+			if (!p) { CloseHandle(h); return out; }
+			m.h = h;
+			m.p = (const volatile BYTE*)p;
+		}
+		const volatile uint32_t* hdr = (const volatile uint32_t*)m.p;
+		const uint32_t magic = hdr[0], tick = hdr[1], chars = hdr[2];
+		if (magic != 0x3143534Bu) return out;   // "KSC1"
+		if ((DWORD)(GetTickCount() - (DWORD)tick) > 5000) return out;
+		const uint32_t n = std::min<uint32_t>(chars, 2000u);
+		const volatile wchar_t* t = (const volatile wchar_t*)(m.p + 12);
+		std::wstring line;
+		for (uint32_t i = 0; i < n; i++) {
+			const wchar_t c = t[i];
+			if (c == L'\n') { out.push_back(line); line.clear(); }
+			else line.push_back(c);
+		}
+		out.push_back(line);
+		return out;
+	}
 	ULONGLONG m_openTick = 0;
 	ULONGLONG m_iniTick = 0;
 	ClipGuardSettings m_s;

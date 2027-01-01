@@ -58,13 +58,13 @@ public:
 		if (!pre) Release();
 		m_preOk = false;
 		m_why.clear();
-		m_fails = 0;   // 1.2.4
+		m_fails = 0;   // 2.148.0
 		if (!pre && !LoadLibs()) return false;
 		if (!pre && !LoadEngine()) return false;
 		// 2.141.9: an engine smaller than the picture (same shape): the two pictures are shrunk into
 		// it and the result is scaled back up (bilinear both ways)
 		m_picW = w; m_picH = h;
-		m_scaled = m_W != w;
+		m_scaled = m_W != w || m_warp;
 		m_PH = m_scaled ? (UINT)std::lround((double)h * (double)m_W / (double)w) : h;
 		if (m_W > w || m_H < m_PH || m_H - m_PH >= 64) { m_why = Fmt("engine is %ux%u, the picture %ux%u", m_W, m_H, w, h); return false; }
 		if (!MakeGpu(dev)) return false;
@@ -73,10 +73,10 @@ public:
 	}
 
 	// The picture in between prev and cur (both SRVs of w x h), into out (a UAV of w x h).
-	// 1.3.0: an upscaler for the made frame (src -> rtv at the picture's size), e.g. RAVU-Zoom-AR;
+	// 2.150.0: an upscaler for the made frame (src -> rtv at the picture's size), e.g. RAVU-Zoom-AR;
 	// nullptr: Lanczos in the scale-up pass.
 	using UpFn = std::function<bool(ID3D11ShaderResourceView* src, ID3D11RenderTargetView* rtv)>;
-	const wchar_t* UpName() const { return m_upUsed ? L"RAVU" : L"Lanczos"; }
+	const wchar_t* UpName() const { return m_warp ? L"4K pixels" : m_upUsed ? L"RAVU" : L"Lanczos"; }
 	bool Run(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* prev, ID3D11ShaderResourceView* cur, ID3D11UnorderedAccessView* out, float t = 0.5f, const UpFn* up = nullptr)
 	{
 		if (!m_ready) return false;
@@ -110,7 +110,7 @@ public:
 		// 2.142.0: scene cut: how different the two pictures are (mean luma difference on a 256 x 144
 		// grid), summed on the GPU; the last pass uses it, so nothing waits
 		{
-			// 1.7.1: the last pair's sum kept as [2] (the spike test), [3] = the cut decision (set below)
+			// 2.161.2: the last pair's sum kept as [2] (the spike test), [3] = the cut decision (set below)
 			const D3D11_BOX b0 = { 0, 0, 0, 4, 1, 1 };
 			ctx->CopySubresourceRegion(m_prevBuf, 0, 0, 0, 0, m_diffBuf, 0, &b0);
 			const UINT zero[4] = {};
@@ -148,18 +148,18 @@ public:
 		// 3. the model's output into the picture
 		{
 			ID3D11ShaderResourceView* srv[1] = { m_outSrv };
-			ID3D11UnorderedAccessView* uav[1] = { m_scaled ? m_smallUav.p : out };
+			ID3D11UnorderedAccessView* uav[2] = { m_scaled ? m_smallUav.p : out, m_maskUav };
 			ID3D11Buffer* cb[1] = { m_cb };
 			ctx->CSSetShader(m_csUnpack, nullptr, 0);
 			ctx->CSSetShaderResources(0, 1, srv);
-			ctx->CSSetUnorderedAccessViews(0, 1, uav, nullptr);
+			ctx->CSSetUnorderedAccessViews(0, m_warp ? 2 : 1, uav, nullptr);
 			ctx->CSSetConstantBuffers(0, 1, cb);
 			ctx->Dispatch((m_W / 2 + 7) / 8, (m_PH + 7) / 8, 1);
-			ID3D11ShaderResourceView* nsrv[3] = {};
-			ID3D11UnorderedAccessView* nuav[1] = {};
+			ID3D11ShaderResourceView* nsrv[4] = {};
+			ID3D11UnorderedAccessView* nuav[2] = {};
 			QBegin(ctx);   // 2.146.0: GPU time of the scale-up and still/cut passes
 			bool upDone = false;
-			if (m_scaled && up && *up && MakeBig(ctx)) {   // 1.3.0: the chosen upscaler, the real frame's detail the same way
+			if (m_scaled && !m_warp && up && *up && MakeBig(ctx)) {   // 2.150.0: the chosen upscaler, the real frame's detail the same way
 				ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
 				ctx->CSSetShaderResources(0, 1, nsrv);
 				{   // the earlier frame shrunk as the engine got it
@@ -195,32 +195,34 @@ public:
 			}
 			m_upUsed = upDone;
 			if (m_scaled && !upDone) {   // 2.141.9: back up to the picture's size
-				ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
-				ID3D11ShaderResourceView* ssrv[3] = { m_smallSrv, prev, cur };   // 2.146.0: the real frames for their detail
+				ctx->CSSetUnorderedAccessViews(0, 2, nuav, nullptr);
+				ID3D11ShaderResourceView* ssrv[4] = { m_smallSrv, prev, cur, m_maskSrv };   // 2.146.0: the real frames for their detail
 				ID3D11UnorderedAccessView* ouav[1] = { out };
 				ID3D11SamplerState* smp[1] = { m_smp };
 				ctx->CSSetShader(m_csUp, nullptr, 0);
-				ctx->CSSetShaderResources(0, 3, ssrv);
+				ctx->CSSetShaderResources(0, 4, ssrv);
 				ctx->CSSetUnorderedAccessViews(0, 1, ouav, nullptr);
 				ctx->CSSetSamplers(0, 1, smp);
 				ctx->Dispatch((m_picW + 7) / 8, (m_picH + 7) / 8, 1);
 			}
 			ID3D11Buffer* ncb[1] = {};
-			ctx->CSSetShaderResources(0, 3, nsrv);
+			ctx->CSSetShaderResources(0, 4, nsrv);
 			ctx->CSSetUnorderedAccessViews(0, 1, nuav, nullptr);
 			ctx->CSSetConstantBuffers(0, 1, ncb);
 			ctx->CSSetShader(nullptr, nullptr, 0);
 		}
 		// 2.142.0: at a scene cut the earlier picture again instead of a blend of two shots
 		{
-			ID3D11ShaderResourceView* srv[3] = { prev, nullptr, cur };   // 2.144.0: cur for still areas
+			const bool copied = CopyMade(ctx, out);
+			UpdateCb(ctx, 0u, t, copied ? 1u : 0u);
+			ID3D11ShaderResourceView* srv[3] = { prev, copied ? m_madeSrv.p : nullptr, cur };   // 2.144.0: cur for still areas
 			ID3D11UnorderedAccessView* uav[2] = { out, m_diffUav };   // 2.145.0: the cut sum read and the still count added here
 			ctx->CSSetShader(m_csCut, nullptr, 0);
 			ctx->CSSetShaderResources(0, 3, srv);
 			ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
 			ID3D11Buffer* cb[1] = { m_cb };
 			ctx->CSSetConstantBuffers(0, 1, cb);
-			ctx->Dispatch((m_picW + 7) / 8, (m_picH + 7) / 8, 1);
+			ctx->Dispatch((m_picW + 15) / 16, (m_picH + 15) / 16, 1);
 			ID3D11ShaderResourceView* nsrv[3] = {};
 			ID3D11UnorderedAccessView* nuav[2] = {};
 			ID3D11Buffer* ncb[1] = {};
@@ -229,16 +231,16 @@ public:
 			QEnd(ctx);
 			// counted for the log two runs later (never waiting): [0] the cut sum, [1] still pixels
 			ctx->CopyResource(m_diffStage[m_stageW], m_diffBuf);
-			{ LARGE_INTEGER qq; QueryPerformanceCounter(&qq); m_stageQ[m_stageW] = qq.QuadPart; }   // 1.7.1: when, for the log
+			{ LARGE_INTEGER qq; QueryPerformanceCounter(&qq); m_stageQ[m_stageW] = qq.QuadPart; }   // 2.161.1: when, for the log
 			m_stageW = (m_stageW + 1) % 3;
 			if (m_stageN < 3) m_stageN++;
 			if (m_stageN == 3) {
 				D3D11_MAPPED_SUBRESOURCE mm;
 				if (SUCCEEDED(ctx->Map(m_diffStage[m_stageW], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mm))) {
 					const UINT* v = (const UINT*)mm.pData;
-					// 1.7.1: pairs that differ 4% or more, with when, for the log (cuts and near misses)
+					// 2.161.1: pairs that differ 4% or more, with when, for the log (cuts and near misses)
 					const float pct = 100.0f * (float)v[0] / (1000.0f * 256.0f * 144.0f);
-					const bool isCut = v[3] != 0;   // 1.7.1: the shader's decision (10%+, or a 6%+ spike)
+					const bool isCut = v[3] != 0;   // 2.161.2: the shader's decision (10%+, or a 6%+ spike)
 					const int kind = v[0] > kCutSum ? 0 : (isCut ? 1 : 2);   // cut / quick / near
 					if (isCut || v[0] > kNearSum) {
 						m_dr[m_drHead] = { m_stageQ[m_stageW], pct, kind };
@@ -281,22 +283,23 @@ public:
 		m_csDown.Release(); m_csUpR.Release(); m_smallPrev.Release(); m_smallPrevSrv.Release(); m_smallPrevUav.Release();
 		for (int i = 0; i < 2; i++) { m_big[i].Release(); m_bigSrv[i].Release(); m_bigRtv[i].Release(); }
 		m_bigTried = false; m_upUsed = false;
-		m_csUp.Release(); m_small.Release(); m_smallSrv.Release(); m_smallUav.Release(); m_smp.Release();
+		m_mask.Release(); m_maskSrv.Release(); m_maskUav.Release(); m_csUp.Release(); m_small.Release(); m_smallSrv.Release(); m_smallUav.Release(); m_smp.Release();
+		m_made.Release(); m_madeSrv.Release(); m_madeTried = false;
 		m_csDiff.Release(); m_csCut.Release(); m_diffBuf.Release(); m_diffUav.Release();
 		for (auto& t : m_diffStage) t.Release();
 		m_stageW = 0; m_stageN = 0; m_cuts = 0; m_stillSum = 0.0; m_stillN = 0;
-		m_near = 0; m_drNew = 0;   // 1.7.1
-		m_quick = 0; m_prevBuf.Release();   // 1.7.1
+		m_near = 0; m_drNew = 0;   // 2.161.1
+		m_quick = 0; m_prevBuf.Release();   // 2.161.2
 		m_constDone = false; m_evPending = false; m_lastMs = -1.0;
 	}
 
 	int Fails() const { return m_fails; }
 	// 2.142.0: scene cuts found (the in-between slot shows the earlier frame again)
 	unsigned Cuts() const { return m_cuts; }
-	// 1.7.1: frame pairs between 4% and the cut (blended, not caught), and the newest pairs of 4% or
+	// 2.161.1: frame pairs between 4% and the cut (blended, not caught), and the newest pairs of 4% or
 	// more with their time (QPC at the run), taken once each for the log
 	unsigned Near() const { return m_near; }
-	unsigned Quick() const { return m_quick; }   // 1.7.1: cuts found by the spike rule (under 10%)
+	unsigned Quick() const { return m_quick; }   // 2.161.2: cuts found by the spike rule (under 10%)
 	struct DiffRec { LONGLONG q; float pct; int kind; };   // kind: 0 cut (10%+), 1 quick (spike), 2 near (blended)
 	int TakeDiffs(DiffRec* out, int max)
 	{
@@ -399,7 +402,8 @@ private:
 		}
 		const nvinfer1::Dims di = m_engine->getTensorShape(m_inName.c_str());
 		const nvinfer1::Dims dout = m_engine->getTensorShape(m_outName.c_str());
-		if (di.nbDims != 4 || di.d[1] != 11 || dout.nbDims != 4 || dout.d[1] != 3) { m_why = "engine's input / output isn't RIFE's (11 / 3 planes)"; return false; }
+		if (di.nbDims != 4 || di.d[1] != 11 || dout.nbDims != 4 || (dout.d[1] != 3 && dout.d[1] != 5)) { m_why = "engine's input / output isn't RIFE's (11 / 3 or 5 planes)"; return false; }
+		m_warp = dout.d[1] == 5;   // it gives the motion and the blend, the picture is made from the real frames
 		if (m_engine->getTensorDataType(m_inName.c_str()) != nvinfer1::DataType::kHALF || m_engine->getTensorDataType(m_outName.c_str()) != nvinfer1::DataType::kHALF) {
 			m_why = "engine's input / output isn't fp16 (build it with --inputIOFormats=fp16:chw --outputIOFormats=fp16:chw)"; return false;
 		}
@@ -432,13 +436,14 @@ private:
 			bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 			return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &buf));
 		};
-		if (!makeBuf(plane * 11 * 2, m_inBuf) || !makeBuf(plane * 3 * 2, m_outBuf)) { m_why = "can't make the shared buffers (video memory?)"; return false; }
+		const UINT outN = m_warp ? 5 : 3;
+		if (!makeBuf(plane * 11 * 2, m_inBuf) || !makeBuf(plane * outN * 2, m_outBuf)) { m_why = "can't make the shared buffers (video memory?)"; return false; }
 		D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
 		ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
 		ud.Buffer.NumElements = plane * 11 * 2 / 4; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
 		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
 		sd.Format = DXGI_FORMAT_R32_TYPELESS; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-		sd.BufferEx.NumElements = plane * 3 * 2 / 4; sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+		sd.BufferEx.NumElements = plane * outN * 2 / 4; sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
 		if (FAILED(dev->CreateUnorderedAccessView(m_inBuf, &ud, &m_inUav)) || FAILED(dev->CreateShaderResourceView(m_outBuf, &sd, &m_outSrv))) { m_why = "can't make the buffer views"; return false; }
 		if (cudaGraphicsD3D11RegisterResource_(&m_inRes, m_inBuf, 0) != 0 || cudaGraphicsD3D11RegisterResource_(&m_outRes, m_outBuf, 0) != 0) {
 			m_why = "CUDA can't use the D3D11 buffers"; return false;
@@ -446,7 +451,7 @@ private:
 		// the shaders
 		CComPtr<ID3DBlob> b1, b2;
 		if (FAILED(CompileShader(kPack, nullptr, "cs_5_0", &b1)) || FAILED(dev->CreateComputeShader(b1->GetBufferPointer(), b1->GetBufferSize(), nullptr, &m_csPack))) { m_why = "pack shader failed"; return false; }
-		if (FAILED(CompileShader(kUnpack, nullptr, "cs_5_0", &b2)) || FAILED(dev->CreateComputeShader(b2->GetBufferPointer(), b2->GetBufferSize(), nullptr, &m_csUnpack))) { m_why = "unpack shader failed"; return false; }
+		if (FAILED(CompileShader(m_warp ? kUnpackM : kUnpack, nullptr, "cs_5_0", &b2)) || FAILED(dev->CreateComputeShader(b2->GetBufferPointer(), b2->GetBufferSize(), nullptr, &m_csUnpack))) { m_why = "unpack shader failed"; return false; }
 		// 2.141.9: the sampler (shrinking, scaling up) and, for a smaller engine, its picture and the scaling-up shader
 		D3D11_SAMPLER_DESC smd = {};
 		smd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -461,7 +466,10 @@ private:
 			CComPtr<ID3DBlob> b3;
 			if (FAILED(dev->CreateTexture2D(&td, nullptr, &m_small)) || FAILED(dev->CreateShaderResourceView(m_small, nullptr, &m_smallSrv)) ||
 				FAILED(dev->CreateUnorderedAccessView(m_small, nullptr, &m_smallUav))) { m_why = "can't make the small picture"; return false; }
-			if (FAILED(CompileShader(kUp, nullptr, "cs_5_0", &b3)) || FAILED(dev->CreateComputeShader(b3->GetBufferPointer(), b3->GetBufferSize(), nullptr, &m_csUp))) { m_why = "scale-up shader failed"; return false; }
+			td.Format = DXGI_FORMAT_R16_FLOAT;
+			if (m_warp && (FAILED(dev->CreateTexture2D(&td, nullptr, &m_mask)) || FAILED(dev->CreateShaderResourceView(m_mask, nullptr, &m_maskSrv)) ||
+				FAILED(dev->CreateUnorderedAccessView(m_mask, nullptr, &m_maskUav)))) { m_why = "can't make the blend picture"; return false; }
+			if (FAILED(CompileShader(m_warp ? kWarp : kUp, nullptr, "cs_5_0", &b3)) || FAILED(dev->CreateComputeShader(b3->GetBufferPointer(), b3->GetBufferSize(), nullptr, &m_csUp))) { m_why = "scale-up shader failed"; return false; }
 		}
 		// 2.142.0: the scene cut test: a 4-byte sum on the GPU, its shaders, and three read-back copies for the log
 		{
@@ -496,11 +504,11 @@ private:
 		return true;
 	}
 
-	void UpdateCb(ID3D11DeviceContext* ctx, UINT writeConst, float t)
+	void UpdateCb(ID3D11DeviceContext* ctx, UINT writeConst, float t, UINT copied = 0)
 	{
 		D3D11_MAPPED_SUBRESOURCE m;
 		if (FAILED(ctx->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-		struct { UINT W, H, PH, wc; float t, gx, gy; UINT sc; UINT picW, picH, p2, p3; } c = { m_W, m_H, m_PH, writeConst, t, 2.0f / (float)(m_W - 1), 2.0f / (float)(m_H - 1), m_scaled ? 1u : 0u, m_picW, m_picH, 0, 0 };
+		struct { UINT W, H, PH, wc; float t, gx, gy; UINT sc; UINT picW, picH, p2, p3; } c = { m_W, m_H, m_PH, writeConst, t, 2.0f / (float)(m_W - 1), 2.0f / (float)(m_H - 1), m_scaled ? 1u : 0u, m_picW, m_picH, copied, 0 };
 		memcpy(m.pData, &c, sizeof(c));
 		ctx->Unmap(m_cb, 0);
 	}
@@ -602,6 +610,50 @@ void main(uint3 id : SV_DispatchThreadID)
 	O[id.xy] = float4(saturate(G.Load(int3(id.xy, 0)).rgb + (a - GA.Load(int3(id.xy, 0)).rgb) * keep), 1.0);
 }
 )";
+	// a motion engine: its motion and blend as two pictures, then both real frames moved by it (Catmull-Rom, 9 reads) and blended
+	static constexpr const char* kUnpackM = R"(
+ByteAddressBuffer I : register(t0);
+RWTexture2D<float4> O : register(u0);
+RWTexture2D<float> K : register(u1);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint x = id.x * 2, y = id.y;
+	if (x >= W || y >= PH) return;
+	uint pb = W * H * 2, o = (y * W + x) * 2;
+	uint4 f = uint4(I.Load(o), I.Load(o + pb), I.Load(o + 2 * pb), I.Load(o + 3 * pb));
+	uint k = I.Load(o + 4 * pb);
+	O[uint2(x, y)] = f16tof32(f & 0xffff); O[uint2(x + 1, y)] = f16tof32(f >> 16);
+	K[uint2(x, y)] = f16tof32(k & 0xffff); K[uint2(x + 1, y)] = f16tof32(k >> 16);
+}
+)";
+	static constexpr const char* kWarp = R"(
+Texture2D<float4> F : register(t0);   // motion in engine pixels: xy for A, zw for B
+Texture2D<float4> A : register(t1);
+Texture2D<float4> B : register(t2);
+Texture2D<float> K : register(t3);
+SamplerState S : register(s0);
+RWTexture2D<float4> O : register(u0);
+cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
+float3 Cat(Texture2D<float4> T, float2 p, float2 sz)   // p: the place in pixels, middles at .5
+{
+	float2 c = floor(p - 0.5) + 0.5, f = p - c;
+	float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+	float2 w12 = w1 + w2, i = 1.0 / sz, p0 = (c - 1.0) * i, p3 = (c + 2.0) * i, p12 = (c + w2 / w12) * i;
+	return T.SampleLevel(S, float2(p0.x, p0.y), 0).rgb * w0.x * w0.y + T.SampleLevel(S, float2(p12.x, p0.y), 0).rgb * w12.x * w0.y + T.SampleLevel(S, float2(p3.x, p0.y), 0).rgb * w3.x * w0.y
+		+ T.SampleLevel(S, float2(p0.x, p12.y), 0).rgb * w0.x * w12.y + T.SampleLevel(S, float2(p12.x, p12.y), 0).rgb * w12.x * w12.y + T.SampleLevel(S, float2(p3.x, p12.y), 0).rgb * w3.x * w12.y
+		+ T.SampleLevel(S, float2(p0.x, p3.y), 0).rgb * w0.x * w3.y + T.SampleLevel(S, float2(p12.x, p3.y), 0).rgb * w12.x * w3.y + T.SampleLevel(S, float2(p3.x, p3.y), 0).rgb * w3.x * w3.y;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (id.x >= picW || id.y >= picH) return;
+	float2 sz = float2(picW, picH), p = id.xy + 0.5, u = p / sz;
+	float4 f = F.SampleLevel(S, u, 0) * (sz / float2(W, PH)).xyxy;
+	O[id.xy] = float4(saturate(lerp(Cat(B, p + f.zw, sz), Cat(A, p + f.xy, sz), saturate(K.SampleLevel(S, u, 0)))), 1.0);
+}
+)";
 	static constexpr const char* kUp = R"(
 Texture2D<float4> I : register(t0);
 Texture2D<float4> A : register(t1);
@@ -647,9 +699,9 @@ void main(uint3 id : SV_DispatchThreadID)
 	// grid, x 1000 per sample, summed: a cut above kCutMean (a starting value, to be checked on films).
 	static constexpr float kCutMean = 0.10f;
 	static constexpr UINT kCutSum = (UINT)(kCutMean * 1000.0f * 256.0f * 144.0f);
-	// 1.7.1: near misses for the log: 4% and up (blended)
+	// 2.161.1: near misses for the log: 4% and up (blended)
 	static constexpr float kNearMean = 0.04f;
-	// 1.7.1: the spike rule: a cut also when the pair differs 6% or more and at least twice the pair
+	// 2.161.2: the spike rule: a cut also when the pair differs 6% or more and at least twice the pair
 	// before (a cut or whip pan jumps in one frame; a pan builds up over several)
 	static constexpr float kSpikeMean = 0.06f;
 	static constexpr UINT kSpikeSum = (UINT)(kSpikeMean * 1000.0f * 256.0f * 144.0f);
@@ -660,7 +712,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	int m_drHead = 0, m_drNew = 0;
 	unsigned m_near = 0;
 	unsigned m_quick = 0;
-	CComPtr<ID3D11Buffer> m_prevBuf;   // 1.7.1: the last pair's sum, carried over the clear
+	CComPtr<ID3D11Buffer> m_prevBuf;   // 2.161.2: the last pair's sum, carried over the clear
 	static constexpr const char* kDiff = R"(
 Texture2D<float4> A : register(t0);
 Texture2D<float4> B : register(t1);
@@ -678,23 +730,50 @@ void main(uint3 id : SV_DispatchThreadID)
 )";
 	static constexpr const char* kCut = R"(
 Texture2D<float4> P : register(t0);
+Texture2D<float4> M : register(t1);   // RIFE's picture (a copy of O, which can't be read here)
+Texture2D<float4> N : register(t2);
 RWTexture2D<float4> O : register(u0);
 RWByteAddressBuffer D : register(u1);   // 2.145.0: [0] the cut sum, [1] still pixels (added here)
-groupshared uint gStill;
 cbuffer C : register(b0) { uint W; uint H; uint PH; uint wc; float t; float gx; float gy; uint sc; uint picW; uint picH; uint p2; uint p3; };
-Texture2D<float4> N : register(t2);
 // 2.144.0: still areas (titles, words on screen): where the two real pictures are the same, the
 // real full-size pixels (their average) instead of RIFE's, which is made at the engine's size and
 // can drag still edges along with the motion behind them.
-// 2.145.0: each pixel on its own (2.144.0 also needed the 8 around it, so a letter's edge next to
-// moving picture kept RIFE's), and 0.03 (was 0.012) so grain doesn't count as movement.
+// the same means the same PATTERN, not one pixel on its own (2.145.0): in what moves many
+// pixels are alike by chance, and each was put over RIFE's (specks, jagged lines, cracks). Now a pixel
+// counts when the two differ by kStill or less AND the 7 x 7 around it is alike in both (correlation
+// from 90%, all of it from 95%) and has a pattern to tell by (spread from 4%, all of it from 6%).
+// Elsewhere RIFE's pixel stays. Black in both pictures (black bars, space) stays black unless RIFE
+// has something over kDark there (a bright thing passing over black). 40 moments of 40 films: specks in what moves 0.889 to 0.001%.
 static const float kStill = 0.03;   // largest difference that counts as the same (a starting value)
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+static const float kBlack = 1.5 / 1023.0, kDark = 0.04;
+groupshared uint gStill;
+groupshared float2 gL[22 * 22];       // both pictures' luma, the group's 16 x 16 and 3 around
+groupshared float gA[22 * 16], gB[22 * 16], gAA[22 * 16], gBB[22 * 16], gAB[22 * 16];   // sums of 7 along each line
+void Get(uint k, int2 org)
+{
+	int2 q = clamp(org + int2(k % 22, k / 22) - 3, int2(0, 0), int2(picW, picH) - 1);
+	float3 w = float3(0.2627, 0.6780, 0.0593);
+	gL[k] = float2(dot(P.Load(int3(q, 0)).rgb, w), dot(N.Load(int3(q, 0)).rgb, w));
+}
+void Line(uint k)
+{
+	uint o = (k / 16) * 22 + (k % 16);
+	float2 s = 0, ss = 0; float ab = 0;
+	[unroll] for (uint i = 0; i < 7; i++) { float2 v = gL[o + i]; s += v; ss += v * v; ab += v.x * v.y; }
+	gA[k] = s.x; gB[k] = s.y; gAA[k] = ss.x; gBB[k] = ss.y; gAB[k] = ab;
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
 	if (gi == 0) gStill = 0;
+	const int2 org = int2(gid.xy) * 16;
+	Get(gi, org);
+	if (gi + 256 < 22 * 22) Get(gi + 256, org);
 	GroupMemoryBarrierWithGroupSync();
-	// 1.7.1: [2] = the pair before's sum: a 6%+ spike of at least twice it is a cut too
+	Line(gi);
+	if (gi + 256 < 22 * 16) Line(gi + 256);
+	GroupMemoryBarrierWithGroupSync();
+	// 2.161.2: [2] = the pair before's sum: a 6%+ spike of at least twice it is a cut too
 	const uint s = D.Load(0), pv = D.Load(8);
 	const bool cut = s > CUTSUM || (s > SPIKESUM && s >= 2u * pv);
 	if (id.x == 0 && id.y == 0) D.Store(12, cut ? 1u : 0u);
@@ -703,13 +782,58 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 		if (cut) O[id.xy] = float4(a, 1.0);
 		else {
 			float3 b = N.Load(int3(id.xy, 0)).rgb, d = abs(a - b);
-			if (max(d.r, max(d.g, d.b)) <= kStill) { O[id.xy] = float4(0.5 * (a + b), 1.0); InterlockedAdd(gStill, 1); }
+			if (max(d.r, max(d.g, d.b)) <= kStill) {
+				float2 m = 0, q = 0; float ab = 0;
+				[unroll] for (uint i = 0; i < 7; i++) {
+					uint k = (lid.y + i) * 16 + lid.x;
+					m += float2(gA[k], gB[k]); q += float2(gAA[k], gBB[k]); ab += gAB[k];
+				}
+				m /= 49.0; q /= 49.0; ab /= 49.0;
+				float2 v = max(q - m * m, 0.0);
+				float alike = (ab - m.x * m.y) / sqrt(max(v.x * v.y, 1e-10)), spread = sqrt(min(v.x, v.y));
+				float f = saturate((alike - 0.90) / 0.05) * saturate((spread - 0.04) / 0.02);
+				if (p2 == 0) f = f >= 0.5 ? 1.0 : 0.0;   // no copy of RIFE's picture: one or the other
+				if (f < 1.0 && max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) <= kBlack) {
+					float3 x = M.Load(int3(id.xy, 0)).rgb;
+					if (p2 == 0 || max(x.r, max(x.g, x.b)) <= kDark) f = 1.0;
+				}
+				if (f > 0.0) {
+					float3 r = 0.5 * (a + b);
+					if (f < 1.0) r = lerp(M.Load(int3(id.xy, 0)).rgb, r, f);
+					O[id.xy] = float4(r, 1.0);
+					if (f >= 0.5) InterlockedAdd(gStill, 1);
+				}
+			}
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
 	if (gi == 0 && gStill != 0) D.InterlockedAdd(4, gStill);
 }
 )";
+	// RIFE's picture copied, for the soft edge of the still areas
+	CComPtr<ID3D11Texture2D> m_made;
+	CComPtr<ID3D11ShaderResourceView> m_madeSrv;
+	bool m_madeTried = false;
+	bool CopyMade(ID3D11DeviceContext* ctx, ID3D11UnorderedAccessView* out)
+	{
+		CComPtr<ID3D11Resource> res;
+		out->GetResource(&res);
+		if (!m_madeTried) {
+			m_madeTried = true;
+			CComQIPtr<ID3D11Texture2D> tex(res);
+			CComPtr<ID3D11Device> dev;
+			ctx->GetDevice(&dev);
+			if (tex && dev) {
+				D3D11_TEXTURE2D_DESC td = {};
+				tex->GetDesc(&td);
+				td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0;
+				if (FAILED(dev->CreateTexture2D(&td, nullptr, &m_made)) || FAILED(dev->CreateShaderResourceView(m_made, nullptr, &m_madeSrv))) { m_madeSrv.Release(); m_made.Release(); }
+			}
+		}
+		if (!m_madeSrv) return false;
+		ctx->CopyResource(m_made, res);
+		return true;
+	}
 	CComPtr<ID3D11ComputeShader> m_csDiff, m_csCut;
 	CComPtr<ID3D11Buffer> m_diffBuf, m_diffStage[3];
 	CComPtr<ID3D11UnorderedAccessView> m_diffUav;
@@ -725,6 +849,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 	UINT m_W = 0, m_H = 0, m_PH = 0;
 	UINT m_picW = 0, m_picH = 0;
 	bool m_scaled = false;
+	bool m_warp = false;
+	CComPtr<ID3D11Texture2D> m_mask;
+	CComPtr<ID3D11ShaderResourceView> m_maskSrv;
+	CComPtr<ID3D11UnorderedAccessView> m_maskUav;
 	CComPtr<ID3D11Texture2D> m_small;
 	CComPtr<ID3D11ShaderResourceView> m_smallSrv;
 	CComPtr<ID3D11UnorderedAccessView> m_smallUav;

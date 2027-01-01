@@ -22,7 +22,7 @@
 
 #include "RifeTrt.h"   // 2.141.0
 
-#include <climits>   // 1.7.0
+#include <climits>   // 2.159.0
 #include <DXGI1_2.h>
 #include <dxva2api.h>
 #include <dxgi1_5.h>
@@ -36,7 +36,7 @@
 #include "VideoProcessor.h"
 #include "SubPic/DX11SubPic.h"
 #include "ml_model.h"
-#include "MlGen2.h"   // ClipGuard Media Player 1.20.0: the Gen 2 tone models
+#include "MlGen2.h"   // ClipGuard 2.256.0: the Gen 2 tone models
 #include "ml_features.h"
 #include "face_detect.h"
 #include "sky_seg.h"
@@ -46,9 +46,11 @@
 #include "BYTETracker.h"
 #include "ClipGuard.h"
 #include "NeuralUpscale.h"
-#include <thread>   // 1.2.1: frame lock
-#include "Ravu.h"       // 0.9.6
-#include "SSimDown.h"   // 0.9.6
+#include <thread>   // 2.136.0: frame lock
+#include "SSimSuperRes.h"
+#include "Ravu.h"       // 2.114.0
+#include "SSimDown.h"   // 2.114.0
+#include "FelRing.h"
 
 #include <atomic>
 #include <memory>
@@ -349,10 +351,10 @@ private:
 	CComPtr<ID3D11Texture2D> m_MLStaging;      // CPU-readable copy
 	CComPtr<ID3D11Texture2D> m_MLStagingRing[3];   // 2.141.5: with RIFE, read-backs two frames old (never waiting)
 	unsigned m_MLRingW = 0, m_MLRingN = 0;
-	// 1.18.0: the measurement the ML grade has is this many frames old (2: read before this frame is drawn, of the one before;
+	// 2.250.14: the measurement the ML grade has is this many frames old (2: read before this frame is drawn, of the one before;
 	// 4 with the RIFE read-back ring). Each frame waits that long in m_mlq before the grade, so it is graded with its OWN numbers.
 	UINT m_mlFeatLag = 2;
-	Tex2D_t  m_mlq[5];   // 1.18.0: the frames waiting for their own measurement (up to 4 + the new one)
+	Tex2D_t  m_mlq[5];   // 2.250.14: the frames waiting for their own measurement (up to 4 + the new one)
 	UINT     m_mlqRing = 0, m_mlqN = 0, m_mlqPos = 0, m_mlqOut = 0, m_mlqUsed = 0;   // slots in use, kept, next write, last shown slot, frames held this frame
 	REFERENCE_TIME m_mlqLastT = INVALID_TIME;   // the newest kept frame's time (a jump = seek or skip: started again)
 	CComPtr<ID3D11PixelShader> m_pPSMLDownsample;
@@ -385,45 +387,6 @@ private:
 	int m_DeliveredTrim   = 0;
 	int m_DeliveredShadow = 0;
 	int m_DeliveredPunch  = 0;
-	// Build stamp for the taste operators. A CLASS member, not a function-local:
-	// both the [SHADER-CB] push and the DELIVERED line print it, and two copies of
-	// a literal drift apart -- which would make the two lines disagree about which
-	// build produced them, defeating the whole purpose. Bump on every change to
-	// ApplyLook's operators, the window knee, or the trim mapping.
-	// -a2: the operators are unchanged from v2; the attribution is not. a1 printed
-	// the dials live at log time, which lagged the measured frame by one push, and
-	// ml_debug.csv is append-mode -- so old and new lines would otherwise sit side by
-	// side with the same stamp and different meanings.
-	// v3: the operators moved onto LUMINANCE. v2 shaped R, G and B independently,
-	// which is a colour operation -- saturation and hue rode on the dial and the
-	// frame went unnatural past about +/-3 on live DV material.
-	// v4: the operators moved OUT of the converter into their own stage
-	// (ps_ml_taste.hlsl) drawn after the grade, so the user's dials are the last word
-	// instead of something the model can undo. Stamp bumped because a log line from a
-	// v3 build and one from v4 look identical but describe different stage orders.
-	// v5: exposure trim went BACK to pre-curve after v4 moved it. A display-referred
-	// Hable absorbs a pre-curve gain in its shoulder; post-curve the same gain can
-	// only clip -- measured at +2 trimming 39/256 ramp codes past full scale, +5
-	// 202/256. Only the SHAPE dials (shadow detail, punch) stay in the taste stage.
-	// v6: the Unplugged curve's highlight ceiling now comes from the master's MaxCLL
-	// when the signal carries it (cbuffer[39], nits), else upstream's fixed 4.8 x
-	// sdrNits. Metadata-free sources (DV over HDMI, capture) are byte-identical to v5.
-	// v7: the GT7 family changed in four places that all look identical in the picture
-	// until one of them fails — exposure trim folded into the placement gain (so the
-	// shoulder absorbs it instead of the clamp), the chroma-fade reference derived FROM
-	// that gain rather than restating it (restating it is what ate the highlight cores),
-	// refWhite capped at the shoulder's reach for the manual path as well as the solved
-	// one, and GT7PreCompress's restored residual bounded against black (an unbounded
-	// residual is how a dark fleck inside an explosion rendered as a black pixel).
-	// Bumped because the guard above is invisible in every log line the filter emits:
-	// without a stamp change there is no way to tell a guarded build from the one that
-	// produced the speckles, which is precisely the question being asked right now.
-	// v8: GT7PreCompress's residual amplitude is now bounded by comp/base, not just its
-	// output by zero. v7 shipped the output clamp, which was the wrong guard: the operator
-	// is keep*x + (comp - keep*base), so a deep compression leaves a large NEGATIVE
-	// CONSTANT and crushes every pixel below ~73 nits toward black, not merely the ones
-	// that cross it. Found because disabling softKnee removed the speckles on v7 — which
-	// could only be true if the compressor itself, not its floor, was the cause.
 	static constexpr const wchar_t* kLookStamp = L"v8-residual-amplitude";
 	// Content RECT in the DELIVERED (window-sized) caches — pillarbox columns from
 	// m_videoRect plus the film's own letterbox rows mapped through it. Logged with
@@ -437,7 +400,6 @@ private:
 	bool m_bMLDebug = false;
 	int   m_mlSessionId = 0;      // playback session counter (media-type changes) for log triage
 	bool m_bMLDebugCopy = false; // bind ps_simple to the grade steps (bisect test)
-	bool m_bMLTransition = false; // one frame after an ML on/off change: the ML steps copy (Unplugged 2.3.0)
 	bool m_bMLPostWarpMC = false; // draw the MC step after the custom post-scale chain (NLS on)
 	bool m_bMLShadowDebugVis = false;
 	bool m_bMLContrastDebugVis = false;
@@ -580,6 +542,7 @@ private:
 	float m_MLDebugPred = 0.0f;
 	bool m_bMLActive = false;
 	bool m_bMLFeaturesReady = false;
+	bool m_bMLTransition = false;   // 2.137.0: one frame after an ML on/off change: the ML steps copy
 	bool m_bMLFeaturesStale = false;
 	bool m_bMLConvertSeen = false; // a previous frame's convert output exists
 	bool m_bMLModelLoadTried = false;
@@ -591,7 +554,7 @@ private:
 	CMLModel m_MLGammaModel;
 	CMLModel m_MLShadowModel;
 	CMLModel m_MLHighlightModel;
-	// ClipGuard Media Player 1.20.0: the Gen 2 tone models (MlGen2.h), used in place of the three above while the player's
+	// ClipGuard 2.256.0: the Gen 2 tone models (MlGen2.h), used in place of the three above while the player's
 	// "Tone models" row says Gen 2 (ViewShared.mlGen 1) and all twelve files loaded. And the once-a-second line in laser.log: for the three
 	// numbers that go to the picture, the lowest, the highest and the biggest change from one frame to the next in that second.
 	CMLGen2 m_mlGen2;
@@ -915,36 +878,40 @@ private:
 
 	// ClipGuard: highlight compensation, test views and on-screen overlay (ClipGuard.h).
 	CClipGuard m_ClipGuard;
+	void OnFrameTiming(double cap, double fwd, double wait, double draw) override { m_ClipGuard.AddTiming(cap, fwd, wait, draw); }   // 2.128.7
 	// 2.43.0: Upscaler = FSRCNNX: neural 2x luma doubler on the shader scaling path
 	CNeuralUpscale m_NeuralUps;
-	CRavuZoom m_Ravu;                    // 0.9.6: RAVU-Zoom-AR, upscales that are not about 2x
-	CSsimDown m_SsimD;                   // 0.9.6: SSimDownscaler
+	CArtCnnUpscale m_ArtCnn;             // 2.85.0: Upscaler = ArtCNN C4F32
+	CSsimSuperRes m_Ssr;                 // 2.85.0: SSimSuperRes after the upscale
+	CRavuZoom m_Ravu;                    // 2.114.0: RAVU-Zoom-AR, upscales that are not about 2x
+	CSsimDown m_SsimD;                   // 2.114.0: SSimDownscaler
 	bool m_bSsimBusy = false;            // drawing the downscale SSimDownscaler then corrects
 	CComPtr<ID3D11PixelShader> m_pShaderSsimBaseX, m_pShaderSsimBaseY;   // its base downscale: Catmull-Rom
-	CComPtr<ID3D11PixelShader> m_pShaderLensLwX, m_pShaderLensLwY;       // lens Lightweight: Lanczos3
-	CComPtr<ID3D11PixelShader> m_pShaderLensLwDX, m_pShaderLensLwDY;     // and Lanczos for a width that shrinks (2.00 / 2.10)
+	CComPtr<ID3D11PixelShader> m_pShaderLensLwX, m_pShaderLensLwY;       // 2.115.0: lens Lightweight: Lanczos3
+	CComPtr<ID3D11PixelShader> m_pShaderLensLwDX, m_pShaderLensLwDY;     // 2.117.1: and Lanczos for a width that shrinks (2.00 / 2.10)
 	bool m_lensSsim = false;             // the lens's neural 2x is being brought down to size
 	int m_iRavuBanner = 0, m_iSsimdBanner = 0;   // 1 used, 2 loading, 3 failed
-	std::vector<std::wstring> m_scaleSteps;   // the scaling path of the last frame, for the banner
+	std::vector<std::wstring> m_scaleSteps;   // 2.115.0: the scaling path of the last frame, for the banner
 	int m_scaleW1 = 0, m_scaleH1 = 0, m_scaleW2 = 0, m_scaleH2 = 0;
 	std::wstring ScalerName(ID3D11PixelShader* ps);
-	uint32_t m_DitherSeed = 12345u;      // 2.45.0: temporal dither offsets
-	// 2.43.2: Output gamut BT.2020 with a BT.709 (SDR) picture: convert its colour
-	// to BT.2020 as the last step before dither (the projector stays in BT.2020).
-	CComPtr<ID3D11PixelShader> m_pPSGamut2020;
-	bool Gamut2020Step();
-	bool m_bNeuralBusy = false;          // inside the 2x resize (no second doubling)
-	int  m_iNeuralBanner = 0;            // banner: 0 not used, 1 running, 2 loading, 3 failed
-	CD3D11Rectangle     m_ClipGuardRect;   // ClipGuard overlay panel, bars and key caps
-	CD3D11Quadrilateral m_ClipGuardQuad;   // ClipGuard overlay icon
-	Tex2D_t  m_ClipGuardDelay[49];   // 1.16.0: 49 (48 frames held)  // look-ahead: the last frames, shown 2-12 frames late
-	UINT     m_ClipGuardDelayN = 0;
-	REFERENCE_TIME m_rtClipGuardShownDelay = 0;   // 2.68.0: how far the frame on screen is behind m_rtStart (look-ahead); subtitles follow it
-	// Banner "Skipped": frames skipped in the first 10 s of playback, and in
-	// the 10 s after a seek, don't count (the picture is still settling).
-	unsigned m_LastFrames = 0;           // frame count on the last frame (a drop means a new file)
-	unsigned m_SkipBase = 0;             // skipped frames not counted
-	// 1.2.1: frame lock (file playback). A thread notes when each refresh happens (DXGI
+	bool m_bSsrBusy = false;             // drawing the upscale SSimSuperRes then corrects
+	int  m_iSsrBanner = 0;               // banner: 0 not used, 1 running, 2 loading, 3 failed
+	// 2.87.0 (Test only): Dolby Vision P7 FEL. The engine decodes the enhancement
+	// layer into the FEL ring (FelRing.h); the frame's picture goes to m_felTex.
+	HANDLE m_felMap = nullptr;
+	fel::Ring* m_felRing = nullptr;
+	DWORD m_felOpenTick = 0;
+	DWORD m_felSeenTick = 0;             // last frame whose RPU said FEL (FEL stays chosen 10 s)
+	CComPtr<ID3D11Texture2D> m_felTex[3];
+	CComPtr<ID3D11ShaderResourceView> m_felSrv[3];
+	// 2.133.0: the layer enlarged with the Annex B filters (FelFilter.h): vertical pass
+	// into m_felV, horizontal into m_felUp; m_felUpOk when this frame's are ready.
+	Tex2D_t m_felV[3], m_felUp[3];
+	CComPtr<ID3D11PixelShader> m_pPSFelV[2], m_pPSFelH;   // V luma, V chroma, H
+	bool m_felUpOk = false, m_felUpFailed = false;
+	HRESULT FelUpscale();
+	void FelUpRelease();
+	// 2.136.0: frame lock (file playback). A thread notes when each refresh happens (DXGI
 	// WaitForVBlank); every film frame is aimed at a refresh N refreshes after the previous
 	// frame's (2 at 47.952 Hz) and presented just after the refresh before it, so jitter of a
 	// millisecond no longer decides between two refreshes. When the film's clock and the display
@@ -957,45 +924,92 @@ private:
 	LONGLONG m_flTarget = 0;                 // the refresh the last frame was aimed at (QPC), 0 none
 	unsigned m_flFrames = 0, m_flHolds = 0, m_flShifts = 0;
 	bool m_flUsed = false;                   // the last frame went through the lock
-	double m_flOff = 0.0;                    // QPC minus stream time (QPC ticks), smoothed
-	int m_flEvent = 0;                       // this frame: 0 steady, 1 hold, 2 shift, 3 (re)start
+	double m_flOff = 0.0;                    // 2.136.1: QPC minus stream time (QPC ticks), smoothed
+	int m_flEvent = 0;                       // 2.136.2: this frame: 0 steady, 1 hold, 2 shift, 3 (re)start
 	bool m_flOffValid = false;
 	bool FrameLockOn() const;
 	void FrameLockStart();
 	void FrameLockStop();
 	bool FrameLockWait(REFERENCE_TIME frameStartTime, int field);
-	LONGLONG FrameLockAim(REFERENCE_TIME frameStartTime);
-	void FrameTimingLog(LONGLONG aim, bool mid);
-	LONGLONG m_ftDrawn = 0, m_ftAim = 0, m_ftTgt[32] = {};
+	LONGLONG FrameLockAim(REFERENCE_TIME frameStartTime);   // 2.244.9: the refresh the frame being drawn will be aimed at
+	void FrameTimingLog(LONGLONG aim, bool mid);            // 2.244.9: drawn to shown, for laser.log
+	LONGLONG m_ftDrawn = 0, m_ftAim = 0, m_ftTgt[32] = {};  // this frame: drawn at, its refresh worked out then (QPC)
 	UINT m_ftId[32] = {}, m_ftSeen = 0, m_ftN = 0, m_ftMiss = 0, m_ftMid = 0, m_ftUpN = 0;
 	double m_ftSum = 0.0, m_ftLo = 1e9, m_ftHi = -1e9, m_ftUpSum = 0.0, m_ftUpLo = 1e9, m_ftUpHi = -1e9;
 	ULONGLONG m_ftTick = 0;
-	// the last frame: m_flTwo its made picture was shown before it; for the skip log: drawing / waiting / showing (ms), RIFE
+	// 2.244.16: the last frame: m_flTwo its made picture was shown before it; for the skip log: drawing / waiting / showing (ms), RIFE
 	// (0 off, 1 made, 2 left out, 3 none), the laser's share on it and on the one before
 	bool m_flTwo = false;
 	double m_skDraw = 0.0, m_skWait = 0.0, m_skShow = 0.0;
 	int m_skRife = 0;
-	unsigned m_skRun = 0;
+	unsigned m_skRun = 0;   // 2.244.17: frames dropped since the last one drawn
 	float m_skShare0 = 1.0f, m_skShare1 = 1.0f;
 	void OnFrameSkipped(REFERENCE_TIME film, double lateMs) override;
-	void BeforeRunning() override { m_rife.PreloadWait(); }   // the film's first frame waits for RIFE's engine, loaded on its own thread
+	void BeforeRunning() override { m_rife.PreloadWait(); }
+	UINT m_felW = 0, m_felH = 0;
+	CComPtr<ID3D11Buffer> m_pFelConstants;
+	bool m_felHave = false;              // this frame's EL picture is in m_felTex
+	UINT m_felHits = 0, m_felMiss = 0, m_felConsecMiss = 0;
 	bool m_bOutGammaWas = false;         // 2.88.1
 	bool OutGammaActive() const;
+	bool m_bHdrTestWas = false;          // 2.254.0: Output as HDR (test)
+	bool HdrTestActive() const;
 	CRect m_bnVideo;                     // 2.88.0: banner: the video rect its top was worked out for
 	float m_bnTopFrac = -1.0f;           // 2.88.0: the smallest top bar seen in this film (-1 none yet)
-	float m_bnCand = 0.0f;               // 1.2.0: a bigger top bar waiting to hold for 10 s
-	ULONGLONG m_bnCandSince = 0;         // 1.2.0: since when (0 none)
-	// the signal's gamma from ClipGuard on (EBL+'s lift and level), and the tone-mapped picture's step to it
+	float m_bnCand = 0.0f;               // 2.128.6: a bigger top bar waiting to hold for 10 s
+	ULONGLONG m_bnCandSince = 0;         // 2.128.6: since when (0 none)
+	int64_t m_felLastDelta = 0;          // closest EL time to a missed frame (100 ns), for the log
+	int64_t m_felRingMin = 0, m_felRingMax = 0;   // 2.87.2: the EL times in the ring at the last lookup
+	int64_t m_felOffset = 0;             // 2.87.2: learned EL time minus frame time (100 ns)
+	int64_t m_felOffsetCand = 0;
+	int m_felOffsetVotes = 0;
+	int m_felMaxWait = -1;               // 2.87.3: longest wait for a lagging EL picture (2 ms steps)
+	void FelLogLine(const char* text);
+	void LaserLogLine(const char* text);   // 2.165.2: into the player's laser.log
+	// 2.276.0: LaserLogLine only stamps the line and queues it; this thread writes the queue to the file, so the thread that
+	// draws the frames never waits on the disk. Started at the first line, stopped (queue written out) by the destructor.
+	std::mutex m_llM;
+	std::condition_variable m_llCv;
+	std::deque<std::string> m_llQ;
+	std::thread m_llTh;
+	bool m_llRun = false, m_llDone = false;
+	void LaserLogWork();
+	void LaserLogStop();
+	void FelTick(IMediaSample* pSample, bool want);
+	bool FelLookup(REFERENCE_TIME rt);
+	bool FelTextures(UINT w, UINT h);
+	void FelConstants();
+	void FelClose();
+	uint32_t m_DitherSeed = 12345u;      // 2.45.0: temporal dither offsets
+	// 2.43.2: Output gamut BT.2020 with a BT.709 (SDR) picture: convert its colour
+	// to BT.2020 as the last step before dither (the projector stays in BT.2020).
+	CComPtr<ID3D11PixelShader> m_pPSGamut2020;
+	bool Gamut2020Step();
+	// 2.244.6: the signal's gamma from ClipGuard on (DBLE+'s lift and level), and the tone-mapped picture's step to it
 	CComPtr<ID3D11PixelShader> m_pPSLutGamma;
 	CComPtr<ID3D11Buffer> m_pCBLutGamma;
 	float m_sigGamma = 2.2f;
 	bool m_lutStep = false, m_bCorrToSdr = false;
-	float m_cgSlotGam[49] = {};
+	float m_cgSlotGam[49] = {};   // 2.244.7: the gamma each held tone-mapped frame's signal was prepared for
 	Tex2D_t m_lgOut;              // a held frame corrected to the new LUT's
 	void LutGammaUpdate();
+	bool m_bNeuralBusy = false;          // inside the 2x resize (no second doubling)
+	int  m_iNeuralBanner = 0;            // banner: 0 not used, 1 running, 2 loading, 3 failed
+	CD3D11Rectangle     m_ClipGuardRect;   // ClipGuard overlay panel, bars and key caps
+	CD3D11Quadrilateral m_ClipGuardQuad;   // ClipGuard overlay icon
+	Tex2D_t  m_ClipGuardDelay[49];   // 2.240.3: up to 48 frames held (was 25)  // look-ahead: the last frames, shown 2-12 frames late (2.166.0: 24 with laser off on black)
+	UINT     m_ClipGuardDelayN = 0;
+	REFERENCE_TIME m_rtClipGuardShownDelay = 0;   // 2.68.0: how far the frame on screen is behind m_rtStart (look-ahead); subtitles follow it
+	// Banner "Skipped": frames skipped in the first 10 s of playback, and in
+	// the 10 s after a seek, don't count (the picture is still settling).
+	unsigned m_LastFrames = 0;           // frame count on the last frame (a drop means a new file)
+	unsigned m_SkipBase = 0;             // skipped frames not counted
 	REFERENCE_TIME m_SkipGraceT = 0;     // played time since the start or seek, up to 10 s
 	UINT     m_ClipGuardDelayPos = 0;
-	long long m_cgSeq = 0, m_cgSlotSeq[49] = {}, m_laserShownSeq = -1;   // 1.8.0: frames counted into the look-ahead; each slot's number; the shown one's
+	// 2.261.0: the look-ahead keeps each frame once: the samples counted (ProcessSample), the one kept last and its field; a seek happened (Flush)
+	unsigned long long m_cgSampleNo = 0, m_cgHoldSample = ~0ull;
+	bool     m_cgHoldSecond = false, m_cgHoldFlush = false;
+	long long m_cgSeq = 0, m_cgSlotSeq[49] = {}, m_laserShownSeq = -1;   // 2.240.5: 49, one per held frame (was 25: 48 look-ahead wrote past it)   // 2.165.3: frames counted into the look-ahead; each slot's number; the shown one's
 	UINT     m_ClipGuardDelayRing = 0;  // slots in use (look-ahead + 1), 0 = off
 	Tex2D_t  m_ClipGuardOut;        // copy of the picture as sent, measured for the readout
 	// 2.93.0: Depth (Detail / Edges / Depth), see Depth.h
@@ -1014,12 +1028,52 @@ private:
 	void ReleaseDepth();
 	bool DepthActive() const;   // any of the three above 0 and not switched off for comparing
 	HRESULT DrawDepth(Tex2D_t* pInput, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool bypass);
+	float m_depthPeak = 0.0f;
 	// 2.105.0: anamorphic lens and 12-point screen geometry, set by ClipGuard Media Player
 	// through the shared block Local\ClipGuard_view_v1 (see ReadView).
-	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t gmSpace, caOn, ca[60], rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t capFiles; int32_t appPath, appMs10; int32_t dpOn, dpWhy, dpTemp, dpCur, dpLift, dpDeep, dpProj; int32_t dpDark; int32_t dpSmooth, subIgn; int32_t mlGen; };   // 1.18.0: dpDark = EBL+'s Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect); 1.19.0: dpSmooth = Smooth deep scenes 0 Off, 1 Mild, 2 Strong; subIgn = Ignore subtitles 0 Off, 1 On
-	static_assert(offsetof(ViewShared, dpProj) == 616 && offsetof(ViewShared, dpDark) == 620 && offsetof(ViewShared, dpSmooth) == 624 && offsetof(ViewShared, subIgn) == 628 && offsetof(ViewShared, mlGen) == 632, "ViewShared: the player writes dpProj at 616, dpDark at 620, dpSmooth at 624, subIgn at 628");   // 1.19.0
+	struct ViewShared { int32_t magic, seq, lens100, screen100, aspect1000, geoOn, geoEdit, pt[24], detail, grain, cbState, cbKbps, cbMode, lensUp, chromaCg, ravu, ssimDown, anaMem, themeOn, themeBg, themeCard, themeDim, themeGrey, themeHi, stereo, rife, rifeUp, gmOn; float gmM[9], gmI[9], gmY[3], gmGamma; int32_t advBanner, primOk; float prim[8], primCov[3]; int32_t gmSpace, primLOk; float primL[6]; int32_t caOn, ca[60]; int32_t rifeMove; int32_t laserMode, laserLead, laserMin, laserVp, laserShort, laserOffVp; int32_t dbleCut, dbleLead, dbleBack; int32_t dbleDark; int32_t irisDark, irisBelow, irisGain, irisDelay, irisOpen, irisNClose, irisNOpen; int32_t dpOn, dpWhy, dpTemp, dpCur; int32_t appPath, appMs10; int32_t dpLift; int32_t dpTest; int32_t dpDeep; int32_t dpProj; int32_t dpDark; int32_t dpSmooth; int32_t subIgn; int32_t hdrTest; int32_t mlGen; int32_t dpFix; int32_t ver; int32_t capOld; int32_t tablet; int32_t diag; };   // 2.272.0: diag 1: the tablet app shows its Diagnostics page (offset 768)   // 2.266.0: tablet 1: the tablet app is connected to the player (the lift average is then measured without the banner too); capOld is the public edition's field, not used here   // 2.264.0: ver: the player's version, major x 1000000 + minor x 1000 + patch (0 = an older player)   // 2.262.0: dpFix: the laser colour corrections, bit 0 Color shift saved, 1 Deep dimming saved, 2 / 3 each taken by the laser program, 4 not taken (the banner's applied row)   // 2.256.0: mlGen: Tone models, 0 Gen 1, 1 Gen 2 (MlGen2.h)   // 2.254.0: hdrTest: Output as HDR (test), 1 = the driver flags HDR10, make the output HDR10 in the final pass   // 2.253.0: subIgn: Ignore subtitles, 0 Off, 1 On   // 2.252.0: dpSmooth: Smooth deep scenes, 0 Off, 1 Mild, 2 Strong   // 2.251.0: dpDark: Stay dark, 0 Off, 1 Mild, 2 Strong, 3 Max (DbleCollect)   // 2.244.17: dpProj 1 = the Valerion's EBL+ (same rules, its own names on the banner)   // 2.244.15: dpDeep: DBLE+'s deepest dimming, 5 / 8 / 10 / 12 times (0 = an older player: 8)   // 2.244.8: dpTest 1 = the grey laser test plays   // 2.244.2: dpLift: DBLE+'s lift, 0 the whole picture, 1 per area   // 2.244.0: DBLE+ always on: dpOn bits 0-3 0 not holding (stock DBLE), 1 holding, 2 holding with a menu up, 3 starting, bit 4 paused; dpWhy 0 off or fine, else why it doesn't hold (DpBanner); dpTemp = the laser's temperature x100 << 16 | the one the colours were corrected at x100; dpCur = the currents R << 20 | G << 10 | B (were dpBelow, dpStuck, dpMid; what follows about those is history)   // 2.240.3: dpMid bit 0 = DBLE+ mid-scene on, bits 8-15 = the ramp in frames (12 / 24 / 48); 2.241.2: bits 16-23 = the X key's count (DBLE+ takes over now); 2.241.3: bits 1-5 = the mid-scene give-back / 10 (0-20), bits 24-27 = the give-back at cuts / 10 (0-10) (2.242.0: unused; dpBelow = take | cut << 10 | mid << 20, average levels x10, 5-500)   // 2.240.2: dpStuck 1 = a hand-back was not made yet (keep the 8x lift); 2.240.0: dpOn 1 = DBLE+ allowed now (TITAN, laser app 2.5, playing), dpBelow = the DBLE level it takes over under (5-250); d2Knee / d2Lead unused   // 2.238.0: the TITAN's switches: appPath 0 none yet, 1 the laser app, 2 ADB (the app didn't answer), 3 ADB (no app); appMs10 the last one's time, 0.1 ms   // 2.233.0: DBLE 2.0 (d2On 1 = on; d2Deep 5 or 8 = deepest dimming x-times; d2Knee 50-95 = the roll-off's knee, % of what the laser can show; d2Lead = frames the laser level is sent before its frame)   // 2.180.0: irisNClose / irisNOpen: how often the player has closed / opened the iris in this film (for the banner)     // 2.178.0: irisOpen: the iris opens again at this DBLE level or more   // 2.177.0: iris in dark scenes: irisDark 0 off, 1 Darker picture, 2 Deeper blacks; irisBelow: the iris closes below this DBLE level; irisGain: the light F7.0 takes away, x100 (270 = 2.7 times); irisDelay: ms from the switch being wanted to the picture following it     // 2.171.0: dbleDark: DBLE only in dark scenes (0 = off, else dark below this level, 1-255)     // 2.169.0: DBLE off at cuts (dbleCut 1 = on), off dbleLead frames before the frame that needs the laser, back on dbleBack frames after it   // 2.168.4: laserOffVp = the Video Processor's off timing, frames (negative = late); laserLead is frames now   // 2.168.2: laserShort = the shortest black switched, ms (0 = Auto)   // 2.168.0: laserVp 1 = laser off on black for the Video Processor too   // 2.164.0: laser off on black (laserMode 1 = on), lead 0-5 frames, minimum black run 0-6   // 2.157.0: lens colour fringe (CA): 5 x 3 zones, each red x, y and blue x, y in 1/100 px at 4K   // 2.155.2: primL: R, G, B xy measured through the LUT   // 2.155.0: gmSpace: the LUT's target, 0 BT.709, 1 BT.2020   // 2.154.2: advBanner: the banner's second row (tone curve, primaries); prim: the LUT's measured R, G, B, white xy; primCov: BT.2020 / P3 / 709 coverage   // 2.154.0: gamut mapping to the projector's measured primaries (gmOn 1 = on; matrices row-major)   // 2.139.0: stereo: 3D films 0 Auto, 1 Off, 2 side-by-side, 3 top-and-bottom   // 2.120.0: the Media Player's theme (0x00RRGGBB), themeOn 1 = set   // 2.118.1: chromaCg 3 KrigBilateral (Video Processor with the lens)   // 2.117.0: anaMem: this film's shape remembered by the player (x1000, 0 none)   // 2.115.0: lensUp 0 Standard, 1 Neural 2x first, 2 Lightweight   // 2.114.0: ravu 1 RAVU-Zoom-AR for upscales, ssimDown 1 SSimDownscaler for downscales   // 2.111.0: chromaCg 0 Unplugged's choice, 1 JointBilateral, 2 CfL   // 2.109.0: ClipBit state (0 off, 1 on, 2 on for this film), bitrate, setting   // 2.107.0: detail, grain 0-100
+	static_assert(offsetof(ViewShared, dpDeep) == 724 && offsetof(ViewShared, dpDark) == 732 && offsetof(ViewShared, dpSmooth) == 736 && offsetof(ViewShared, subIgn) == 740 && offsetof(ViewShared, hdrTest) == 744 && offsetof(ViewShared, mlGen) == 748 && offsetof(ViewShared, dpFix) == 752 && offsetof(ViewShared, ver) == 756, "ViewShared: the player writes dpDeep at 724, dpDark at 732, dpSmooth at 736, subIgn at 740, hdrTest at 744, mlGen at 748");   // 2.251.0, 2.252.0, 2.253.0
 	HANDLE m_hViewMap = nullptr;
-	// 1.2.3: RIFE 24p -> 48p on the finished picture (RifeTrt.h)
+	const volatile ViewShared* m_pView = nullptr;
+	ULONGLONG m_viewRetry = 0;
+	ViewShared m_view = {};
+	bool CapOld() const { return LatencyLive() && m_view.capOld == 1; }   // public edition (public 1.14.0): capture with its own (older) settings
+	bool m_bGamutMapOn = false, m_bGamutMapLogged = false;
+	// 2.154.2: the advanced banner's tone curve, measured by running the tone mapping
+	// shader (with this scene's constants) over a grey ramp of PQ codes.
+	static constexpr int kTcN = 48;
+	static constexpr float kTcPqMax = 0.9026f;   // PQ code of 4000 nits
+	Tex2D_t m_tcIn, m_tcOut, m_tcStage;
+	float m_tcNits[kTcN] = {};
+	bool m_tcHave = false, m_tcPending = false, m_bCorrPqCodes = false;
+	ULONGLONG m_tcNext = 0;
+	void ToneCurveProbe(ID3D11Buffer* pCB);
+	void ToneCurveRead();
+	// 2.272.0: the tablet app's Diagnostics page. Measured only while that page is open (ViewShared.diag), about 4 times a second, read
+	// back without waiting, and handed to the player in Local\ClipGuard_diag_v1 (DiagWrite has the layout).
+	Tex2D_t m_dgTm, m_dgLut;
+	CComPtr<ID3D11ComputeShader> m_pCSDgH, m_pCSDgL;
+	CComPtr<ID3D11Buffer> m_dgHBuf, m_dgLBuf, m_dgCB, m_dgHStage[2], m_dgLStage[2];
+	CComPtr<ID3D11UnorderedAccessView> m_dgHUav, m_dgLUav;
+	bool m_dgTried = false, m_dgOk = false, m_dgHBusy[2] = {}, m_dgLBusy[2] = {}, m_dgHPq[2] = {}, m_dgHistPq = false;
+	ULONGLONG m_dgHNext = 0, m_dgLNext = 0, m_dgHT = 0, m_dgLT = 0;
+	UINT m_dgHist[129] = {};
+	float m_dgGrp[56] = {};
+	HANDLE m_hDiagMap = nullptr;
+	volatile int32_t* m_pDiag = nullptr;
+	bool DiagOn() const { return m_view.magic == 0x56574543 && m_view.diag == 1; }
+	bool DiagSetup();
+	void DiagRelease();
+	void DiagTone(const Tex2D_t& in, const CRect& rect, ID3D11Buffer* pCB);
+	void DiagLut(const Tex2D_t& in, const CRect& srcRect, ID3D11RenderTargetView* pBack, const D3D11_VIEWPORT& vpBack, const FLOAT* constants);
+	void DiagWrite();   // 2.154.0: the final pass maps to the projector's primaries
+	CRect m_videoRectOrig;   // the rect the player gave (before the lens)
+	CRect m_srcRectAna;      // the source part shown (the letterbox cut off with the lens)
+	int m_s3dFilm = -1;      // 2.139.0: the film the 3D check belongs to (the player's count)
+	int m_s3dShown = 0;      // 2.139.0: the eye shown: 0 the whole frame, 1 left half (side-by-side), 2 top half (top-and-bottom)
+	bool m_s3dFull = false;  // ... and the frame holds two full-size eyes (its shape halved / doubled)
+	int StereoNow() const;   // 2.139.0: the setting, or what the picture showed (Auto)
+	// 2.141.0 (test): RIFE 24p -> 48p on the finished picture (RifeTrt.h)
 	RifeTrt m_rife;
 	bool m_rifeTried = false;           // Init was tried for this size (m_rife.Why() says why not)
 	UINT m_rifeW = 0, m_rifeH = 0;
@@ -1040,20 +1094,21 @@ private:
 	int m_rifeCur = 0;                  // which of the two holds this frame's picture
 	bool m_rifeHavePrev = false;        // the other one holds the frame before it
 	REFERENCE_TIME m_rifeLastT = INVALID_TIME;
-	bool m_rifeAim = false;             // the frame lock aims later (time for RIFE)
-	unsigned m_rifeMade = 0, m_rifeNot = 0, m_rifeLeft = 0;   // m_rifeLeft: left out when a refresh was taken back
+	bool m_rifeAim = false;             // the frame lock aims a refresh later (time for RIFE)
+	unsigned m_rifeMade = 0, m_rifeNot = 0, m_rifeLeft = 0;   // 2.244.16: m_rifeLeft: left out when a refresh was taken back
 	int m_flN = 0;                      // refreshes per frame (frame lock)
-	UINT m_rifeLat = 0;                 // the device's frame latency set with RIFE
-	UINT m_rifeLatBefore = 0;           // 1.2.4: the frame latency before RIFE, put back when it's turned off
-	static bool RifeSetUp();            // 1.2.4: rife.engine is there (the swap chain gets RIFE's buffers)
+	UINT m_rifeLat = 0;                 // 2.141.7: the device's frame latency set with RIFE
+	UINT m_rifeLatBefore = 0;           // 2.148.0: the frame latency before RIFE, put back when it's turned off
+	static bool RifeSetUp();            // 2.148.0: rife.engine is there (the swap chain gets RIFE's buffers)
+	unsigned m_geoFrame = 0;            // 2.151.0: the geometry dither pattern changes each frame
 	bool RifeWanted() const;
 	bool RifePrepare(ID3D11Texture2D* pBackBuffer, REFERENCE_TIME frameStartTime);
 	void RifeReset() { m_rifeHavePrev = false; m_rifeLastT = INVALID_TIME; }
-	// 1.7.0: RIFE when moving (Media Player): each new frame's motion against the one before is
+	// 2.159.0: RIFE when moving (Media Player): each new frame's motion against the one before is
 	// measured as it enters the look-ahead (a 960 x 540 luma copy, 16 x 16 blocks searched +-6
 	// pixels there); RIFE runs only for frames in or next to a moving stretch. The setting:
 	// 0 off (always), 1, 2, 3 = at least 20% of the textured blocks moving 4, 10, 20 pixels a
-	// frame (at 3840 wide); the player calls these High, Medium, Low.
+	// frame (at 3840 wide); 2.159.1: the player calls these High, Medium, Low.
 	struct MvRes { long long key = LLONG_MIN; unsigned valid = 0, m[3] = {}, sum = 0; };
 	CComPtr<ID3D11ComputeShader> m_pCSMvDown, m_pCSMvMatch;
 	CComPtr<ID3D11Texture2D> m_mvLuma[2];
@@ -1091,22 +1146,28 @@ private:
 	int m_laserWant = 0;
 	int m_laserT = 0, m_laserOnF = 0, m_laserOffF = 0;
 	int m_holdMs = 0;   // 2.167.0: the look-ahead hold in ms, at the film's own frame length
-	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0, m_laserNoOffUntil = -1;   // 1.9.0: m_laserNoOffUntil = the first picture frame after a black that was relit   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
+	long long m_laserBlackFrom = 0, m_laserBlackFromNew = 0, m_laserNoOffUntil = -1;   // 2.168.2: the first picture frame after a black that was relit   // 2.166.1: the first black frame of the black the light is off for   // 2.166.0: the frames the picture is held back in all (24 with laser off on black)
 	unsigned m_laserOffs = 0, m_laserOffFrames = 0, m_laserSeq = 0;
-	bool m_dbleOffLast = false;   // 1.11.0: DBLE off at cuts: the state last published (for laser.log)
+	bool m_dbleOffLast = false;
+	// 2.192.0: how much of the film played so far DBLE was on (shown frames, as the player was told; pauses don't count;
+	// a new graph, so each film, starts at 0)
+	long long m_dbPctKey = LLONG_MIN;
+	unsigned long long m_dbPctAll = 0, m_dbPctOn = 0;   // 2.169.0: DBLE off at cuts: the state last published (for laser.log)
 	// 2.165.1: once a second while playing: how many shown frames had a peak, missing, lost readbacks, black, peak range
 	unsigned m_lzFrames = 0, m_lzMissing = 0, m_lzBlack = 0, m_lzLost = 0, m_lzAheadSum = 0, m_lzColN = 0, m_lzColAgeSum = 0;
 	int m_lzColAgeMax = -1;
 	int m_lzMin = INT_MAX, m_lzMax = -1;
+	float m_lzAvgMin = 2.0f, m_lzAvgMax = -1.0f;   // 2.241.1: the measured frames' average level this second (DBLE+'s hand-back study)
 	DWORD m_lzTick = 0;
 	void LaserMeasure(const Tex2D_t* in, long long key);   // 2.165.3: key = the look-ahead's frame count
 	void LaserCollect();
 	void LaserUpdate(REFERENCE_TIME frameStartTime);
-	// 1.11.0: DBLE off at cuts, decided early: each frame's DBLE level (the level of its brightest 0.05%)
+	// 2.170.0: DBLE off at cuts, decided early: each frame's DBLE level (the level of its brightest 0.05%)
 	// measured as it enters the hold, with its own compute shader, buffers and readback slots (the black
 	// measure above is not touched). m_dbFlag: 0 DBLE on, 1 DBLE off (before the frame that needs the
 	// laser), 2 DBLE off and the model takes the laser as full; by frame count, like m_blk.
-	struct DbRes { long long key = LLONG_MIN; float p = 1.0f, avg = 0.0f, d2T = 1.0f, d2A = 0.0f, pk = 1.0f; float hh[256] = {}; float ho[64] = {}; };   // ho: of those in hh[255], how many are at 255 + i (over full)   // hh 1.16.2: the count of patches at each level (the roll-off's start)   // d2T / d2A the light EBL+ wants for the frame and the bright area that sets it; pk its true brightest pixel (0-1)
+	struct DbRes { long long key = LLONG_MIN; float p = 1.0f; float dbT = 1.0f, dbA = 0.0f, avg = 0.0f; float d2T = 1.0f, d2A = 0.0f, pk = 1.0f; float hh[256] = {}; float ho[64] = {}; };   // ho of those in hh[255], how many are at 255 + i (over full)
+	   // hh 2.244.23: the frame's count of patches at each level (for the roll-off's start)   // 2.241.0: d2T / d2A DBLE 2.0's rule with the 8x floor (light share, area), pk the frame's true brightest pixel (0-1)   // 2.239.0: dbT the laser DBLE High aims for by area (light share), dbA the bright area that sets it (share of the screen), for DBLE off at cuts' early model; 2.240.0: avg the picture's average level (0-1, for DBLE+'s cuts)
 	DbRes m_dbRes[64];
 	long long m_dbFlagKey[64] = {};
 	BYTE m_dbFlag[64] = {};
@@ -1118,41 +1179,63 @@ private:
 	int m_dblStageW = 0;
 	bool m_dbTried = false, m_dbOk = false, m_dbEarly = false;
 	long long m_dbLastKey = LLONG_MIN, m_dbProc = LLONG_MIN;   // the newest frame measured; the newest one the early model has taken
-	float m_dbLastP = 1.0f, m_dbLaserBefore = 1.0f;   // the early model's laser before the frame it is given (for laser.log)
+	float m_dbLastP = 1.0f, m_dbLastT = 1.0f, m_dbLastA = 0.0f, m_dbLaserBefore = 1.0f;   // the early model's laser before the frame it is given (for laser.log)
 	unsigned m_dbLost = 0;
 	void DbleMeasure(const Tex2D_t* in, long long key, const CRect& rect);
 	void DbleCollect();
 	int  DbleFlag(long long key) const { return (key >= 0 && m_dbFlagKey[(size_t)(key & 63)] == key) ? (int)m_dbFlag[(size_t)(key & 63)] : 0; }
-	// EBL+ (Valerion): the program on the projector holds the laser from the player's start to its end; the level of every
-	// frame in the hold is worked out as it is measured (DbleCollect): the rule and speeds, down to Deepest dimming.
-	// m_dpF what each measured frame asks for (t light share, a the bright area that sets it, fresh the first frame of a
+	// 2.177.0: iris in dark scenes (TITAN, test), on the same early measure (each frame's DBLE level, the level of
+	// its brightest 0.05%, as it enters the hold). m_irFlag: 1 = iris closed (F7.0) while that frame shows; the
+	// player switches the iris (Local\ClipGuard_laser_v1 word 9). Deeper blacks: the picture is multiplied by what
+	// F7.0 takes away, irisDelay ms after the switch is wanted, over kIrisRampMs.
+	// 2.178.0: conservative rules (the first ones followed every shot: four switches in 10 s on 6 Dec); 2.179.0:
+	// - closes at once when kIrisCloseRun frames in a row under the close line are coming (the most the 23-frame
+	//   look-ahead can confirm and still have the iris move as that scene starts): every frame still to be shown
+	//   is marked closed, so the switch goes out about 3 frames before the scene shows (the call takes that long);
+	// - black frames (the brightest 0.05% at kIrisBlack or less: every frame laser off on black acts on) are no
+	//   scene: they never count towards closing, and kIrisBlackRun of them in a row start the count again, so
+	//   after a black the scene that follows is judged on its own frames (a fade to black alone never closes it;
+	//   when a dark scene follows, the iris closes during the black);
+	// - never within 5 s of the last open;
+	// - opens only when kIrisOpenRun frames in a row are at or over the open line (at least 10 over the close
+	//   line), at once: the frames still to be shown are marked open, so the switch goes out before that scene
+	//   shows. Anything between the two lines leaves it as it is.
+	// 2.244.14: whatever the hold, it switches kIrisLead frames before the new scene's first frame; with 48 frames held it closes
+	// only for kIrisCloseRunLong dark frames.
+	static constexpr int kIrisCloseRun = 20, kIrisCloseRunLong = 40, kIrisOpenRun = 12, kIrisBlackRun = 8, kIrisRampMs = 300, kIrisLead = 3;
+	static constexpr float kIrisBlack = 5.0f;   // level (2% of 255, the black of laser off on black)
+	static constexpr float kIrisGamma = 2.4f;   // measured 6 Dec 2026: grey 128 = 18.9% of white
+	BYTE m_irFlag[64] = {};
+	// 2.244.0: DBLE+ (TITAN, private): the laser app holds the laser from the player's start to its end; the level of every
+	// frame in the hold is worked out as it is measured (DbleCollect): DBLE 2.0's rule and speeds with the 8x floor.
+	// 2.244.4: m_dpF what each measured frame asks for (t light share, a the bright area that sets it, fresh the first frame of a
 	// film or after a seek); DpLevels gives each its level in turn (m_dpShareA, known when m_dpKey is the frame). m_dpL the level now
-	// = m_dpAim, what the shot needs, less m_dpLag, what the laser is still behind. noPic: brightest pixel at 2% or below;
+	// = m_dpAim, what the shot needs, less m_dpLag, what the laser is still behind. 2.244.5: noPic: brightest pixel at 2% or below;
 	// m_dpStartTo the last frame seen ahead when the shot's first frame got its level (its start, about a second)
-	static constexpr int kDpLead = 32;
-	static constexpr float kDpStep = 1.10f;
-	static constexpr float kDpDeepest = 1.0f / 20.0f;   // 1.20.0: Deepest dimming also 16x and 20x (was 1/12)
-	// up after a cut 50, 30 and 20% in its first three frames, and out of black on the first picture frame at once to the least from which kDpStep still gets there in time
-	// picture frame at once to the least from which kDpStep still gets there in time. m_dpQuick: how many are left
+	static constexpr int kDpLead = 32;         // 2.244.14 (was 24): 48 held, 47 seen, less 3 to tell a cut and 12 to send the levels ahead
+	static constexpr float kDpStep = 1.10f;   // 2.244.14: the most the level changes from one frame to the next
+	// but up after a cut 50, 30 and 20% in its first three frames, and out of black on the first
+	// picture frame at once to the least from which kDpStep still gets there in time. DBLE+ only (EBL+ as before). m_dpQuick: how many are left
 	static constexpr float kDpQuick[3] = { 1.50f, 1.30f, 1.20f };
 	int m_dpQuick = 0;
 	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
-	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 20 ? d : 8); }   // Deepest dimming, for the frames measured from now on
-	int DpStayDark() const { const int s = m_view.magic == 0x56574543 ? m_view.dpDark : 0; return s >= 0 && s <= 3 ? s : 0; }   // 1.18.0: Stay dark 0 Off, 1 Mild, 2 Strong, 3 Max (an older player: 0)
-	// 1.19.0: Smooth deep scenes. How far every area's lift share is pulled toward the full lift: s -> s + (1 - s) x F x t, F 0.5 Mild,
-	// 0.75 Strong, t 0 at 2x dimming (and less), 1 at 12x, on the dimming's log. 0 = as before (Off, an older player, no dimming)
-	float DpFlat() const
-	{
+	static constexpr float kDpDeepest = 1.0f / 20.0f;   // 2.244.15: the deepest choice; a frame's own floor is already in what it asks for (m_dpF t)   // 2.257.0: 20x (was 1 / 12): the TITAN's 16x and 20x
+	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 20 ? d : 8); }   // Deepest dimming, for the frames measured from now on   // 2.257.0: up to 20 (the player offers 16 and 20 for the TITAN only)
+	int DpStayDark() const { const int s = m_view.magic == 0x56574543 ? m_view.dpDark : 0; return s >= 0 && s <= 3 ? s : 0; }   // 2.251.0: Stay dark 0 Off, 1 Mild, 2 Strong, 3 Max (an older player: 0)
+	// 2.252.0: Smooth deep scenes (0 Off, 1 Mild, 2 Strong; an older player: 0): the dark areas' share of the lift per area s becomes
+	// s + (1 - s) x F x t, F = 0.5 Mild / 0.75 Strong, t = 0 at 2x dimming up to 1 at 12x (log of the dimming), from the shown frame's laser.
+	// Tested on the bench (450 films, ramp50 / ramp75): at 8-12x halos 18.9 -> 9.8 / 5.7, contrast -0.22 / -0.37 stop, grain +13 / +20%.
+	float DpFlat() const {
 		const int m = m_view.magic == 0x56574543 ? m_view.dpSmooth : 0;
 		const float F = m == 1 ? 0.5f : m == 2 ? 0.75f : 0.0f;
 		if (F <= 0.0f || m_dpShownShare >= 0.5f) return 0.0f;
 		return F * std::clamp(std::log2(0.5f / std::max(m_dpShownShare, 1e-4f)) / std::log2(6.0f), 0.0f, 1.0f);
 	}
-	// 1.19.0: Ignore subtitles: the dimming's measurements leave out the bars and the bottom 14% of the picture (laser off on black doesn't)
+	// 2.253.0: Ignore subtitles: the dimming's measurements leave out the bars and the bottom 14% of the picture (laser off on black doesn't)
 	bool SubIgnore() const { return m_view.magic == 0x56574543 && m_view.subIgn == 1; }
 	struct DpFrame { long long key = LLONG_MIN; float t = 1.0f, a = 0.0f; bool fresh = false, noPic = false; };
 	DpFrame m_dpF[64];
-	long long m_dpKey[64] = {}, m_dpProc = LLONG_MIN, m_dpSeen = LLONG_MIN;
+	long long m_dpKey[64] = {}, m_dpProc = LLONG_MIN, m_dpSeen = LLONG_MIN;   // m_dpSeen: the furthest frame looked at in this shot
 	float m_dpL = 1.0f, m_dpAim = 1.0f, m_dpLag = 0.0f, m_dpLagRate = 0.0f, m_dpFallL0 = 0.125f, m_dpFallTgt = 0.125f;
 	bool m_dpRun = false, m_dpFall = false, m_dpLastNoPic = false;
 	long long m_dpStartTo = LLONG_MIN;
@@ -1161,21 +1244,23 @@ private:
 	static float DpRiseTime(float A);
 	int DpNewShot(long long g);
 	void DpLevels();
-	// 1.16.2: where the shown frame's roll-off starts, as a share of the ceiling (0.75-0.95): each frame's own (DpKneeFor, kept per frame in m_dpKi)
-	// averaged over its shot as far as known (15 back, 12 ahead), never later than where more than 1% of the screen is over the ceiling allows
+	// 2.244.23: where the shown frame's roll-off starts, as a share of the ceiling (0.75-0.95; LALD-DESIGN 13): each frame's own (DpKneeFor, kept per
+	// frame in m_dpKi) averaged over its shot as far as known (15 back, 12 ahead), never later than where more than 1% of the screen is over the ceiling allows
 	float DpKnee(long long k, float gamE, long long& a, long long& b);
 	long long m_dpKiKey[64] = {}; float m_dpKi[64] = {}, m_dpKiCap[64] = {}, m_dpKiSh[64] = {}, m_dpKiGam[64] = {};
 	float m_dpShownKnee = 0.75f; ULONGLONG m_dpKneeLogT = 0;
+	static float DpTestPlan(long long n);   // 2.244.8: the grey laser test
+	long long m_dpTestAt = LLONG_MIN, m_dpTestLog = LLONG_MIN;   // its first frame; the last one logged
 	bool m_dpOn = false, m_dpFresh = true;   // m_dpFresh: the next frame is the first of a run (start, seek)
 	int m_dpState = 0;
 	bool m_dpDim = false, m_dpPaused = false, m_dpFill = true;   // dimming allowed (no menu up, not starting); paused; the look-ahead filling
-	struct DpEase { bool dim = false, down = true; long long at = LLONG_MIN; float from = 1.0f; };
+	struct DpEase { bool dim = false, down = true; long long at = LLONG_MIN; float from = 1.0f; };   // 2.244.14: from which frame on, from which level
 	DpEase m_dpEase, m_dpEaseWas;
 	void DpEaseTo(bool dim, long long at, float from);
 	float m_dpShownShare = 1.0f, m_dpShownPk = 1.0f;
 	void DpViewState(bool bypass);
 	float DpShare(long long key) const;
-	// EBL+'s lift per area (ViewShared.dpLift 1); m_dl each measured frame's range (log2 light: lo its
+	// 2.244.2: DBLE+'s lift per area (ViewShared.dpLift 1), from 2.230.2; m_dl each measured frame's range (log2 light: lo its
 	// darkest real content, hi its average light) and what cuts are found by; m_dlMapKey the frames whose areas are in the ring
 	struct DlFrame { long long key = LLONG_MIN; float lo = 0.0f, hi = 1.0f, lv = 0.1f, hist[16] = {}, blk[576] = {}; int chg = -1; };
 	DlFrame m_dl[64];
@@ -1187,25 +1272,35 @@ private:
 	CComPtr<ID3D11UnorderedAccessView> m_dlUav[5];
 	CComPtr<ID3D11ShaderResourceView> m_dlSrv[5];
 	bool DlWant() const { return m_dpOn && m_view.dpLift >= 1; }
+	// 2.262.1: the banner's lift dial: the share of all of the lift the shown picture gets, averaged over it (LiftAvg; -1 none yet)
+	CComPtr<ID3D11ComputeShader> m_pCSLa; CComPtr<ID3D11Buffer> m_laBuf, m_laCB, m_laStage[3]; CComPtr<ID3D11UnorderedAccessView> m_laUav;
+	bool m_laTried = false, m_laOk = false, m_laBusy[3] = {}; float m_laAvg = -1.0f; ULONGLONG m_laT = 0; unsigned m_tabN = 0;   // 2.266.0: m_tabN counts frames for the tablet's lift average
+	void LiftAvg(const Tex2D_t* show, const CRect& rect, bool ai, float lo, float hi);
+	// 2.273.0: the tablet app's Diagnostics page: the shown frame made small (320 x 180) with each place's share of the
+	// lift, about 4 times a second, only while that page is open; handed to the player in Local\ClipGuard_diagpic_v1 (DiagPic has the layout).
+	CComPtr<ID3D11ComputeShader> m_pCSDgP; CComPtr<ID3D11Buffer> m_dgPBuf, m_dgPCB, m_dgPStage[2]; CComPtr<ID3D11UnorderedAccessView> m_dgPUav;
+	bool m_dgPTried = false, m_dgPOk = false, m_dgPBusy[2] = {}; int m_dgPMode[2] = {}, m_dgPW[2] = {}, m_dgPH[2] = {}; float m_dgPFull[2] = {}; ULONGLONG m_dgPNext = 0;
+	HANDLE m_hDiagPic = nullptr; volatile uint32_t* m_pDiagPic = nullptr;
+	void DiagPic(const Tex2D_t* show, const CRect& rect, bool lifted, bool area, bool ai, float lo, float hi);
 	// 2.244.21: AI per area (ViewShared.dpLift 2): per area, with the faces found in the look-ahead (AiFaces.h) given all of the lift and
 	// the dark areas' detail made as visible as it is at full laser
 	bool AiWant() const { return m_dpOn && m_view.dpLift == 2; }
-	// the area filter's edge value (variance of log2 light): 1 with EBL+'s AI per area (halos -25%, flicker -11% on 343 films; was 4),
-	// 4 as before for Per area and for the Valerion's EBL+
-	// the roll-off shaped by the shot's own levels (DpRollTable): AI per area
+	// the area filter's edge value (variance of log2 light): 1 with DBLE+'s AI per area (halos -25%, flicker -11% on 343 films; was 4)
+	// 4 as before for Per area and for the Valerion's EBL+ (left alone: his words)
+	// the roll-off shaped by the shot's own levels (DpRollTable): DBLE+'s AI per area only, as DpEdge
 	// Whole picture and Per area too (343 films: flattened highlights -70%)
 	bool DpRollShot() const { return true; }   // EBL+ too
 	CComPtr<ID3D11Buffer> m_dpRollBuf; CComPtr<ID3D11ShaderResourceView> m_dpRollSrv;
 	bool DpRollSet(long long a, long long b, float gamE, float C, float P);
-	// what is over full is kept through the tone curve, the grade and the look-ahead, and bent in by EBL+'s roll-off: needs the
-	// 16-bit float texture format; the Unplugged curve (7); EBL+ with AI per area. m_carry: as the running frame goes by it
+	// what is over full is kept through the tone curve, the grade and the look-ahead, and bent in by DBLE+'s roll-off: needs the
+	// 16-bit float texture format; the Unplugged curve (7); DBLE+ with AI per area (not EBL+). m_carry: as the running frame goes by it
 	bool m_carry = false;
 	bool CarryWant() const { return m_InternalTexFmt == DXGI_FORMAT_R16G16B16A16_FLOAT && m_dpOn && m_dbMeasure && DpRollShot() && m_view.dpLift == 2 && m_iHdrLocalToneMappingType == 7 && m_pPSCorrection && m_bCorrToSdr && !m_bHDRPassthroughRaw; }
 	// Per area too (343 films: halos -31%)
 	// as a frame's own range (hi - lo, stops) gets small, as in fog, back to 4: 1 from 3 stops up, 4 at 1 stop and under
 	// AI per area: that up to 1.25 stops, 0.3 from 1.75 stops up (fresh exam, 234 films: halos -10%, shimmer -5%)
 	float DpEdge(float range) const { if (m_view.dpLift != 1 && m_view.dpLift != 2) return 4.0f; const float e = 1.0f - std::clamp((range - 1.0f) / 2.0f, 0.0f, 1.0f); return std::pow(4.0f, m_view.dpLift == 2 ? std::lerp(e, -0.868483f, std::clamp((range - 1.25f) / 0.5f, 0.0f, 1.0f)) : e); }
-	CAiPeople m_aiPpl;   // whole people
+	CAiPeople m_aiPpl;   // whole people: DBLE+ only (EBL+ left alone)
 	bool PplWant() const { return AiWant(); }   // EBL+ too
 	bool m_pplSaid = false; std::vector<uint8_t> m_pplMap; CComPtr<ID3D11Texture2D> m_pplTex; CComPtr<ID3D11ShaderResourceView> m_pplSrv;
 	CAiFaces m_ai;
@@ -1243,18 +1338,23 @@ private:
 	void DlNumbers(const UINT* h, long long key);
 	int  DlChange(long long g);
 	bool DlMap(long long s, float& lo, float& hi);
-	template <class I, class W> void DpBanner(I& items, W& wide) const;   // the banner's EBL+ lines
-	bool m_dbMeasure = false;   // the early measure runs (DBLE off at cuts, or EBL+)
+	float DpAvg(long long key) const { return (key >= 0 && m_dbFlagKey[(size_t)(key & 63)] == key) ? m_dpAvgA[(size_t)(key & 63)] : -1.0f; }   // 2.242.0
+	template <class I, class W> void DpBanner(I& items, W& wide) const;   // the banner's DBLE+ lines
+	bool m_dbMeasure = false;   // the early measure runs (2.178.0: whenever the hold is over 12 frames with the Titan model: the banner's DBLE level is read from it)
+	long long m_irDarkFrom = LLONG_MIN;   // 2.244.14: the dark run's first frame
+	bool m_irOn = false, m_irClosedM = false, m_irWantLast = false, m_irShown = false, m_irWaitLogged = false;
+	int  m_irDarkRun = 0, m_irBrightRun = 0, m_irBlackRun = 0;
+	long long m_irOpenKey = LLONG_MIN;   // the frame the last open was decided at
+	float m_irGain = 1.0f, m_irGainFrom = 1.0f, m_irGainTo = 1.0f, m_irGainOut = 1.0f;
+	ULONGLONG m_irT0 = 0;
+	unsigned m_irCloses = 0;
+	bool  m_meterOk = false;    // 2.178.0: the banner's DBLE level comes from the early measure (the shown frame's)
+	float m_meterLv = 0.0f;     // 0-1, lightly smoothed for reading
+	int  IrisFlag(long long key) const { return (key >= 0 && m_dbFlagKey[(size_t)(key & 63)] == key) ? (int)m_irFlag[(size_t)(key & 63)] : 0; }
 	bool DbleOffShown() const;
-	void LaserLogLine(const char* text);
-	const volatile ViewShared* m_pView = nullptr;
-	ULONGLONG m_viewRetry = 0;
-	ViewShared m_view = {};
-	bool CapOld() const { return LatencyLive() && m_view.capFiles != 1; }   // 1.14.0: capture with its own (older) settings
-	bool m_bGamutMapOn = false, m_bGamutMapLogged = false;   // 1.3.0: the final pass maps to the projector's primaries
-	CRect m_videoRectOrig;   // the rect the player gave (before the lens)
-	CRect m_srcRectAna;      // the source part shown (the letterbox cut off with the lens)
-	// 1.5.0: lens colour fringe (lateral CA) correction, after the geometry
+	CComPtr<ID3D11VertexShader> m_pVSGeo;
+	CComPtr<ID3D11PixelShader> m_pPSGeo;
+	// 2.157.0: lens colour fringe (lateral CA) correction, after the geometry
 	CComPtr<ID3D11VertexShader> m_pVSCa;
 	CComPtr<ID3D11PixelShader> m_pPSCa;
 	CComPtr<ID3D11Buffer> m_pCBCa;
@@ -1263,10 +1363,8 @@ private:
 	CComPtr<ID3D11ShaderResourceView> m_pCaSRV;
 	bool m_bCaTried = false;
 	UINT m_caFrame = 0;
-	bool m_bCaInGeo = false;   // 1.5.1: this frame's fringe was done in the geometry pass
+	bool m_bCaInGeo = false;   // 2.158.0: this frame's fringe was done in the geometry pass
 	void DrawCA(ID3D11Texture2D* pBackBuffer);
-	CComPtr<ID3D11VertexShader> m_pVSGeo;
-	CComPtr<ID3D11PixelShader> m_pPSGeo;
 	CComPtr<ID3D11Buffer> m_pCBGeo;
 	CComPtr<ID3D11RasterizerState> m_pRSGeo;
 	CComPtr<ID3D11Texture2D> m_pGeoCopy;
@@ -1277,38 +1375,38 @@ private:
 	bool m_anaScope = false;  // decided: scope (kept for the rest of the film)
 	float m_anaWide = 0.0f;   // 2.116.0: decided: a film between 1.87 and 2.2 in a wider-letterboxed frame, its aspect
 	bool m_anaStretch = false;   // 2.110.0: the lens is filling the height with a scope film now
-	int m_lensNN = 0;            // lens upscale: 0 not used, 1 FSRCNNX, 3 not ready / failed
+	int m_lensNN = 0;            // 2.110.0: banner: 0 not used, 1 FSRCNNX, 2 ArtCNN, 3 not ready / failed
 	Tex2D_t m_lensCrop;          // 2.110.0: the picture without its letterbox, for the neural 2x
-	Tex2D_t m_mixTex;            // 0.9.7: taller but narrower (lens, 2.00 / 2.10): RAVU for the height first
+	Tex2D_t m_mixTex;            // 2.117.0: taller but narrower (lens, 2.00 / 2.10): RAVU for the height first
 	bool m_bMixBusy = false;
-	bool m_anaLensOn = false;    // 0.9.7: the lens is fitting this film (scope or not)
-	int m_anaSrc = 0;            // 0.9.7: how Auto decided: 0 the picture, 2 the film's metadata
-	int m_anaScopeVotes = 0;     // 0.9.7: a "wide" film still turns scope after 4 s of scope letterbox
-	struct DvL5 { int l = 0, r = 0, t = 0, b = 0; ULONGLONG tick = 0; } m_dvL5;   // 0.9.7: the film's active area (metadata)
-	bool m_chromaOver = false;   // 0.9.7: the player's chroma choice is in force
+	bool m_anaLensOn = false;    // 2.117.0: the lens is fitting this film (scope or not)
+	int m_anaSrc = 0;            // 2.117.0: how Auto decided: 0 the picture, 1 remembered, 2 Dolby Vision metadata
+	int m_anaScopeVotes = 0;     // 2.117.0: a "wide" film still turns scope after 4 s of scope letterbox
+	struct DvL5 { int l = 0, r = 0, t = 0, b = 0; ULONGLONG tick = 0; } m_dvL5;   // 2.117.0: Dolby Vision active area (L5)
 	// 2.111.0: JointBilateral / CfL chroma upsampling (ChromaGuided.h), run before the converter
 	CComPtr<ID3D11PixelShader> m_pPSCg[5];   // LR1, LR2, JB, CfL, smoothing
 	int m_cgKey = -1;                        // planar | swap UV << 1, the shaders were built for
 	Tex2D_t m_cgLR1, m_cgLR2, m_cgUp, m_cgOut;
 	ID3D11ShaderResourceView* m_cgResult = nullptr;   // the finished chroma for t4, this frame
 	bool m_cgFailed = false;   // the passes failed: fell back to Catmull-Rom (banner)
+	bool m_chromaOver = false; // 2.118.1: the player's chroma choice is in force (Unplugged's kept in m_iChromaUnplugged)
 	// 2.112.0: load on the banner: GPU % (NVIDIA driver), CPU % (whole PC), and the GPU time
 	// each frame takes (D3D11 timestamps around the drawing, read a few frames later)
 	struct LoadQ { CComPtr<ID3D11Query> dis, t0, t1; bool used = false; };
 	LoadQ m_loadQ[4];
 	int m_loadQi = 0;
 	int m_loadGpu = -1, m_loadCpu = -1;
-	int m_loadTempC = -1, m_loadFan = -1;   // 1.1.0: GPU temperature (C) and fan speed (%)
+	int m_loadTempC = -1, m_loadFan = -1;   // 2.123.0: GPU temperature (C) and fan speed (%)
 	float m_loadMs = -1.0f, m_loadMsAcc = 0.0f; int m_loadMsN = 0;
 	uint64_t m_loadTick = 0, m_cpuIdle = 0, m_cpuTotal = 0;
 	// 2.113.0: Lens upscale switches itself off for a film that keeps skipping frames with it
 	bool m_lensNNOff = false; int m_lensBad = 0; unsigned m_dropLast = 0; int m_lensFilm = -1;
 	int m_lensUpLast = -1; ULONGLONG m_lensRunSince = 0;   // 2.117.1: choosing Neural again turns it back on; only steady playback counts
-	unsigned m_geoFrame = 0;            // 1.3.0: the geometry dither pattern changes each frame
 	void LoadBegin();
 	void LoadEnd();
 	void LoadSample();
 	float FrameLimitMs();
+	void OutputDetail(std::vector<std::wstring>& v);
 	int m_iChromaUnplugged = -1;   // Unplugged's own choice, kept while ClipGuard overrides it
 	HRESULT ChromaGuidedPass();
 	void ReleaseChromaGuided();

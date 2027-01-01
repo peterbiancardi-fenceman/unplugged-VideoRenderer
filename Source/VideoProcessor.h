@@ -158,7 +158,15 @@ protected:
 		MediaSideDataDOVIMetadata msd = {};
 		bool bValid = false;
 		bool bHasMMR = false;
+		bool bFel = false;      // 2.87.0 (Test only): P7 FEL, composed with the engine's enhancement layer
 	} m_Dovi;
+	bool m_bFelAccept = false;  // 2.87.0 (Test only): CheckDoviMetadata takes FEL (the EL is being decoded)
+	// 2.122.0: the DeckLink capture marks frames from the HDMI Dolby Vision tunnel (TV-led).
+	// Their metadata is used whatever "prefer Dolby Vision" says; once the marks stop for
+	// 24 frames the Dolby Vision state is dropped (a capture has no new file to reset it).
+	bool m_dvTunnel = false;     // this sample carries the tunnel mark
+	bool m_doviFromTunnel = false;
+	int  m_dvTunnelMiss = 0;
 
 	bool CheckDoviMetadata(const MediaSideDataDOVIMetadata* pDOVIMetadata, const uint8_t maxReshapeMethon);
 
@@ -215,9 +223,9 @@ protected:
 public:
 	virtual ~CVideoProcessor() = default;
 
-	// ClipGuard Media Player 1.1.0: Video Processor's capture-to-display time in this PC, averaged:
-	// the card's frame arrival -> queued (conversion) -> handed to the renderer (forwarder queue)
-	// -> its time to be drawn (renderer wait) -> drawn and presented (draw).
+	// ClipGuard 2.125.0: Video Processor's capture-to-display time in this PC, averaged:
+	// the card's frame arrival -> queued (conversion) -> handed to the renderer (forwarder
+	// queue) -> its time to be drawn (renderer wait) -> drawn and presented (draw).
 	double m_latCapMs = -1.0, m_latFwdMs = -1.0, m_latWaitMs = -1.0, m_latDrawMs = -1.0, m_latTotalMs = -1.0;
 	ULONGLONG m_latTick = 0;
 	void AddLatency(double cap, double fwd, double wait, double draw)
@@ -226,8 +234,11 @@ public:
 		ema(m_latCapMs, cap); ema(m_latFwdMs, fwd); ema(m_latWaitMs, wait); ema(m_latDrawMs, draw);
 		ema(m_latTotalMs, cap + fwd + wait + draw);
 		m_latTick = GetTickCount64();
+		OnFrameTiming(cap, fwd, wait, draw);
 	}
-	// 1.16.0: a film frame dropped because it came too late: its place in the film, how late (ms).
+	// 2.128.7: each frame's stage times for the log (DX11: CClipGuard's timing list).
+	virtual void OnFrameTiming(double, double, double, double) {}
+	// 2.244.16: a film frame dropped because it came too late: its place in the film, how late (ms).
 	virtual void OnFrameSkipped(REFERENCE_TIME, double) {}
 	virtual void BeforeRunning() {}   // what must be there before the film's clock runs
 	bool LatencyLive() const { return m_latTotalMs >= 0.0 && GetTickCount64() - m_latTick < 3000; }

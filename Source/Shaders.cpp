@@ -768,7 +768,8 @@ HRESULT GetShaderConvertColor(
 	const int chromaScaling,
 	const int convertType,
 	const bool blendDeinterlace,
-	ID3DBlob** ppCode)
+	ID3DBlob** ppCode,
+	const bool bDoviFel)
 {
 	DLog(L"GetShaderConvertColor() started for {} {}x{} extfmt:{:#010x} chroma:{}", fmtParams.str, texW, texH, exFmt.value, chromaScaling);
 
@@ -989,6 +990,25 @@ HRESULT GetShaderConvertColor(
 		}
 	}
 
+	// 2.87.0 (Test only): Dolby Vision P7 FEL. The engine decodes the enhancement
+	// layer; its pictures (10-bit codes in R16_UNORM) are t5-t7 and the inverse
+	// NLQ, normalised to the VDR range, is b4. The residual goes on after the reshape.
+	const bool bFel = bDX11 && pDoviMetadata && bDoviFel;
+	if (bFel) {
+		code.append(
+			"Texture2D felY : register(t5);\n"
+			"Texture2D felU : register(t6);\n"
+			"Texture2D felV : register(t7);\n"
+			"cbuffer PS_DOVI_FEL : register(b4) {\n"
+			"    float4 felOff;\n"
+			"    float4 felSlope;\n"
+			"    float4 felThr;\n"
+			"    float4 felMax;\n"
+			"    float4 felScale;\n"   // xy: source texture to EL coordinates, z: 1 = this frame has its EL
+			"};\n"
+		);
+	}
+
 	ShaderGetPixels(bDX11, fmtParams, exFmt.VideoChromaSubsampling, chromaScaling, blendDeinterlace, code);
 
 	if (pDoviMetadata) {
@@ -997,6 +1017,26 @@ HRESULT GetShaderConvertColor(
 		} else {
 			ShaderDoviReshapePoly(code);
 		}
+	}
+	if (bFel) {
+		code.append(
+			"if (felScale.z > 0.5) {// dovi FEL residual\n"
+			"    float2 ft = input.Tex * felScale.xy;\n"
+			"    float3 elc = float3(felY.Sample(sampL, ft).r, felU.Sample(sampL, ft).r, felV.Sample(sampL, ft).r) * 65535.0;\n"
+			// 2.133.0: felScale.w 1: t5-t7 hold the layer already enlarged with the Annex B
+			// filters, luma at the picture's size (read pixel for pixel), U and V at its
+			// chroma size (linear, as before, to this pixel)
+			"    if (felScale.w > 0.5) {\n"
+			"        uint fw, fh; felY.GetDimensions(fw, fh);\n"
+			"        int2 fp = min(int2(ft * float2(fw, fh)), int2(fw, fh) - 1);\n"
+			"        elc.x = felY.Load(int3(fp, 0)).r * 65535.0;\n"
+			"    }\n"
+			"    float3 r = round(elc) - felOff.xyz;\n"
+			"    float3 m = min((abs(r) - 0.5) * felSlope.xyz + felThr.xyz, felMax.xyz);\n"
+			"    float3 res = (r == 0.0) ? 0.0 : sign(r) * m;\n"
+			"    color.rgb = saturate(color.rgb + res);\n"
+			"}\n"
+		);
 	}
 
 	code.append("//convert color\n");

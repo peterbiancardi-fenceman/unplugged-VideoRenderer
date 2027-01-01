@@ -70,4 +70,5 @@ HRESULT GetShaderConvertColor(
 	const int chromaScaling,
 	const int convertType,
 	const bool blendDeinterlace,
-	ID3DBlob** ppCode);
+	ID3DBlob** ppCode,
+	const bool bDoviFel = false);   // 2.87.0 (Test only): add the P7 FEL residual (t5-t7, b4)
