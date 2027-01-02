@@ -8565,7 +8565,7 @@ void CDX11VideoProcessor::UpdatePostScaleTexures()
 	m_bDitherActive = (m_bUseDither && needDither && m_TexDither.pTexture);
 	// A loaded calibration LUT forces the final pass even with dithering off â€”
 	// it is the last display-referred stage and nothing else can host it.
-	m_bFinalPass = m_bDitherActive || m_bCubeLutEnabled || OutGammaActive() || HdrTestActive();   // 2.88.1: or an output gamma; 2.254.0: or Output as HDR (test)
+	m_bFinalPass = m_bDitherActive || m_bCubeLutEnabled || OutGammaActive();   // 2.88.1: or an output gamma; 2.254.0: or Output as HDR (test)
 	if (m_bFinalPass) {
 		m_pPSFinalPass.Release();
 		m_bFinalPass = SUCCEEDED(CreatePShaderFromResource(
@@ -9344,7 +9344,7 @@ HRESULT CDX11VideoProcessor::FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRen
 		ditherOff[0], ditherOff[1],
 		OutGammaActive() ? (float)m_ClipGuard.OutGamma() : 0.0f,   // 2.88.1
 		1.0f / 2000.0f,                                             // BT.1886 black: 2000:1
-		HdrTestActive() ? (m_iOutputGamut == 1 ? 2.0f : 1.0f) : 0.0f, 100.0f   // 2.254.0: Output as HDR (test), the picture's white in nits; 2.255.0: 2 = the picture is BT.2020 already (Output gamut BT.2020)
+		0.0f /* public 2.0.3: Output as HDR (test) is gone: always off */, 100.0f   // 2.254.0: Output as HDR (test), the picture's white in nits; 2.255.0: 2 = the picture is BT.2020 already (Output gamut BT.2020)
 	};
 	// 2.254.0: the gamma the finished SDR picture is decoded with before it goes into HDR10: the calibration LUT's
 	// when one is on (its gamma known), else the output gamma (2.4 for 2.4 and BT.1886), else Unplugged's 2.2.
@@ -12264,6 +12264,9 @@ void CDX11VideoProcessor::LaserUpdate(REFERENCE_TIME frameStartTime)
 	m_pLaser[2] = (int32_t)s;
 	m_pLaser[3] = (int32_t)GetTickCount();
 	m_pLaser[4] = peak;
+	m_pLaser[50] = m_laAutoPick == -2 ? 0 : m_laAutoPick;   // public 2.0.3: automatic look-ahead: 48, 24, -1 = can't, 0 = not automatic
+	m_pLaser[51] = m_laAutoNeedMB;
+	m_pLaser[52] = m_laAutoFreeMB;
 	m_pLaser[6] = m_holdMs;   // 2.167.0: the picture's hold in ms (the player holds the sound by it)
 	{	// 2.169.0: DBLE off at cuts: the shown frame's state for the player (1 = DBLE off), and how many windows so far
 		const bool dbleOff = m_dpOn || DbleOffShown();   // 2.170.0: decided early with the 24-frame hold   // 2.244.0: DBLE is off while DBLE+ holds
@@ -13769,6 +13772,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			const bool bPqOut = (m_currentSwapChainColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 			const bool bBypass = bPqOut || m_bHDRPassthroughRaw;
 			{	// 2.170.0: DBLE off at cuts, decided early (needs the hold longer than ClipGuard's own 12 frames)
+				LaAutoDecide(bBypass, pInputTexture->desc);   // public 2.0.3: automatic look-ahead, before the hold is read
 				const int hold = m_ClipGuard.HoldFrames();
 				// 2.177.0: iris in dark scenes uses the same early measure
 				m_irOn = !bBypass && m_view.magic == 0x56574543 && m_view.irisDark >= 1 && m_ClipGuard.IrisOk();
@@ -13794,7 +13798,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				// The frame count started again: a new file. Its picture may have
 				// another shape, so the remembered one is dropped.
 				const unsigned frames = (unsigned)m_pFilter->m_FrameStats.GetFrames();
-				if (frames < m_LastFrames) m_ClipGuard.AreaReset();
+				if (frames < m_LastFrames) { m_ClipGuard.AreaReset(); m_laAutoW = 0; }   // public 2.0.3: and the automatic look-ahead is decided again for the new film
 				m_LastFrames = frames;
 				if (m_SkipGraceT < 100000000) {
 					m_SkipGraceT += (m_rtAvgTimePerFrame > 0) ? m_rtAvgTimePerFrame : 416667;
@@ -13860,6 +13864,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 						if (FAILED(t.Create(m_pDevice, d.Format, d.Width, d.Height, Tex2D_DefaultShader))) ok = false;
 					}
 				}
+				if (!ok) LaAutoStep("a held frame could not be made (video memory)");   // public 2.0.3: the automatic pick was too big
 				// 2.261.0:
 				// - the same frame drawn again (a paused film redrawn after a menu key, once a second with a menu up, a still taken): it was kept a second
 				//   time, so the paused picture moved on a frame with every redraw. Now nothing is kept, counted or measured again and the frame shown
@@ -14097,12 +14102,6 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		// 2.88.1: the output gamma turns the final pass on and off as it changes
 		if (OutGammaActive() != m_bOutGammaWas) {
 			m_bOutGammaWas = OutGammaActive();
-			UpdatePostScaleTexures();
-		}
-		// 2.254.0: Output as HDR (test) turns the final pass on and off the same way
-		if (HdrTestActive() != m_bHdrTestWas) {
-			m_bHdrTestWas = HdrTestActive();
-			m_pFilter->LogLine("renderer: Output as HDR (test) %s", m_bHdrTestWas ? "on (HDR10 made in the final pass)" : "off");
 			UpdatePostScaleTexures();
 		}
 		if (m_bFinalPass) {
@@ -15635,7 +15634,6 @@ void CDX11VideoProcessor::OutputDetail(std::vector<std::wstring>& v)
 				if (m_bCubeLutEnabled) v.push_back(std::wstring(std::format(L"Output gamma {} (LUT)", kG[og])));   // 2.97.2: no warning
 				else if (OutGammaActive()) v.push_back(std::wstring(std::format(L"Output gamma {}", kG[og])));
 				else v.push_back(std::wstring(L"Output gamma 2.2"));
-				if (HdrTestActive()) v.push_back(std::wstring(L"Output as HDR10 (test), white 100 nits"));   // 2.254.0
 			}
 }
 
@@ -18047,11 +18045,85 @@ bool CDX11VideoProcessor::OutGammaActive() const
 	return m_currentSwapChainColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 }
 
-// 2.254.0: Output as HDR (test): the player has had the NVIDIA driver flag the signal as HDR10 (its passthrough
-// mode, Windows HDR off). The picture is still made exactly as for SDR and turned into HDR10 in the final pass.
-// Not when the output is already real PQ (HDR passthrough with Windows HDR).
-bool CDX11VideoProcessor::HdrTestActive() const
+// public 2.0.3: automatic look-ahead. While DBLE+ / EBL+ is switched on (ViewShared.laAuto,
+// the player's setting; not with Capture sound Receiver, which stops at 12 frames) the renderer picks the hold itself, once for
+// each film: 48 frames when the ring of held frames fits the video memory Windows says this program may still use
+// (IDXGIAdapter3::QueryVideoMemoryInfo: Budget - CurrentUsage, plus what the ring holds now), else 24, else -1: DBLE+ can't run
+// (it needs a hold over 12) and the Look-ahead row's own value is used, at most 12. The ring is hold + 1 copies of the picture in
+// the working format. Nothing else is counted and there is no card list and no margin. One thing corrects a pick that turns out
+// too big: a ring texture that can't be made steps down one stage (48 -> 24 -> can't). The pick is made once, when the film's first
+// frame gets here: what the player loads after that is not counted, and the pick is not changed again during the film.
+// The pick goes to the player in Local\ClipGuard_laser_v1 words 50 (48, 24, -1, 0 = not automatic), 51 (MB a 24-frame hold
+// needs) and 52 (MB free when it was decided); the sound follows the real hold as before (word 6).
+static UINT64 LaBytesPerPixel(DXGI_FORMAT f)
 {
-	return m_view.magic == 0x56574543 && m_view.hdrTest == 1
-		&& m_currentSwapChainColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+	switch (f) {
+	case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_UNORM: return 8;
+	default: return 4;
+	}
+}
+
+bool CDX11VideoProcessor::LaAutoMem(UINT64& budget, UINT64& usage)
+{
+	if (!m_pDevice) return false;
+	CComPtr<IDXGIDevice> pDev;
+	CComPtr<IDXGIAdapter> pAd;
+	CComPtr<IDXGIAdapter3> pAd3;
+	if (FAILED(m_pDevice->QueryInterface(IID_PPV_ARGS(&pDev))) || FAILED(pDev->GetAdapter(&pAd)) || FAILED(pAd->QueryInterface(IID_PPV_ARGS(&pAd3)))) return false;
+	DXGI_QUERY_VIDEO_MEMORY_INFO mi = {};
+	if (FAILED(pAd3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)) || mi.Budget == 0) return false;
+	budget = mi.Budget;
+	usage = mi.CurrentUsage;
+	return true;
+}
+
+void CDX11VideoProcessor::LaAutoStep(const char* why)
+{
+	if (m_laAutoPick <= 0) return;
+	m_laAutoPick = m_laAutoPick >= 48 ? 24 : -1;
+	m_ClipGuard.SetAutoHold(m_laAutoPick);
+	m_pFilter->LogLine("renderer: automatic look-ahead: %s, now %s", why, m_laAutoPick > 0 ? "24 frames" : "not possible (DBLE+ / EBL+ can't run)");
+}
+
+void CDX11VideoProcessor::LaAutoDecide(bool bBypass, const D3D11_TEXTURE2D_DESC& d)
+{
+	const bool want = !bBypass && m_view.magic == 0x56574543 && m_view.laAuto == 1;
+	if (!want) {
+		if (m_laAutoPick != 0) {
+			m_laAutoPick = 0;
+			m_ClipGuard.SetAutoHold(0);
+			m_pFilter->LogLine("renderer: automatic look-ahead off (the Look-ahead row's value is used)");
+		}
+		m_laAutoW = 0;
+		return;
+	}
+	UINT64 budget = 0, usage = 0;
+	if (m_laAutoPick != 0 && m_laAutoW == d.Width && m_laAutoH == d.Height && m_laAutoFmt == d.Format) {
+		return;
+	}
+	const UINT64 per = (UINT64)d.Width * d.Height * LaBytesPerPixel(d.Format);
+	UINT64 held = 0;
+	for (auto& t : m_ClipGuardDelay) {
+		if (t.pTexture) held += (UINT64)t.desc.Width * t.desc.Height * LaBytesPerPixel(t.desc.Format);
+	}
+	m_laAutoW = d.Width; m_laAutoH = d.Height; m_laAutoFmt = d.Format;
+	m_laAutoChk = m_cgSeq;
+	m_laAutoNeedMB = (int)((per * 25) >> 20);
+	if (!LaAutoMem(budget, usage)) {
+		// Windows gives no budget (no IDXGIAdapter3): nothing to go by, the row's value is used
+		m_laAutoPick = -2;
+		m_laAutoFreeMB = -1;
+		m_ClipGuard.SetAutoHold(0);
+		m_pFilter->LogLine("renderer: automatic look-ahead: Windows gives no video memory budget, the Look-ahead row's value is used");
+		return;
+	}
+	const UINT64 avail = (budget > usage ? budget - usage : 0) + held;
+	m_laAutoFreeMB = (int)(avail >> 20);
+	m_laAutoPick = per * 49 <= avail ? 48 : per * 25 <= avail ? 24 : -1;
+	m_ClipGuard.SetAutoHold(m_laAutoPick);
+	m_pFilter->LogLine("renderer: automatic look-ahead: %s (picture %ux%u, %u bytes a pixel; 48 frames need %llu MB, 24 need %llu MB; free %llu MB: budget %llu MB, in use %llu MB, of it the ring %llu MB)",
+		m_laAutoPick == 48 ? "48 frames" : m_laAutoPick == 24 ? "24 frames" : "not possible, DBLE+ / EBL+ can't run",
+		d.Width, d.Height, (unsigned)LaBytesPerPixel(d.Format), (per * 49) >> 20, (per * 25) >> 20, avail >> 20, budget >> 20, usage >> 20, held >> 20);
 }

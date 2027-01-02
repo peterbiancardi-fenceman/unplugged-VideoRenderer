@@ -1086,6 +1086,12 @@ public:
 	UINT CellsX() const { return m_cx; }
 	UINT CellsY() const { return m_cy; }
 	int LookAheadFrames() const { return m_s.enabled ? std::min(m_s.lookAhead, 12) : 0; }   // ClipGuard's method (2.167.0: at most 12)
+	// public 2.0.3: automatic look-ahead (DBLE+ / EBL+ on): the renderer's pick replaces the Look-ahead row's value. 48 or 24 frames;
+	// -1 = not even 24 fits the video memory: the row's value, at most 12 (DBLE+ can't run); 0 = the row's value
+	int m_laUser = 4, m_laAuto = 0;
+	void ApplyHold() { m_s.lookAhead = (m_s.plus && m_laAuto > 0) ? m_laAuto : (m_s.plus && m_laAuto < 0) ? std::min(m_laUser, 12) : m_laUser; }
+	void SetAutoHold(int n) { m_laAuto = n; ApplyHold(); }
+	int AutoHold() const { return m_laAuto; }
 	int HoldFrames() const { return m_s.enabled ? m_s.lookAhead : 0; }   // 2.167.0: the frames the picture is held (24 = Ultra High Performance)
 	// Frames the shown picture is behind the newest measurement (look-ahead beyond 2).
 	int Lead() const { return std::max(0, LookAheadFrames() - 2); }
@@ -2368,7 +2374,7 @@ public:
 		swprintf_s(v[13], L"%ls", m_s.grid ? L"Fine" : L"Normal");
 		{
 			// 2.68.0: the player says whose look-ahead this is (Media Player / Video Processor).
-			const wchar_t* who = m_s.laSource == 1 ? L" (Kaleidescape)" : m_s.laSource == 2 ? L" (Video Processor)" : m_s.laSource == 3 ? L" (Media Player)" : L"";
+			const wchar_t* who = (m_s.plus && m_laAuto > 0) ? L" (automatic)" : m_s.laSource == 1 ? L" (Kaleidescape)" : m_s.laSource == 2 ? L" (Video Processor)" : m_s.laSource == 3 ? L" (Media Player)" : L"";   // public 2.0.3
 			if (m_s.lookAhead >= 48) swprintf_s(v[14], L"48 frames%ls", who);   // 2.240.3
 			else if (m_s.lookAhead >= 24) swprintf_s(v[14], L"Ultra High Performance%ls", who);   // 2.167.0
 			else if (m_s.lookAhead >= kHPFrames) swprintf_s(v[14], L"High Performance%ls", who);
@@ -4073,8 +4079,9 @@ private:
 			m_s.plus        = s->edition == 1;
 			m_s.kscape      = m_s.plus && s->kscape != 0;
 			m_s.laSource    = m_s.plus ? std::clamp((int)s->kscape, 0, 3) : 0;
-			m_s.lookAhead   = NormLookAhead((int)s->lookAhead);
-			if (!m_s.plus) m_s.lookAhead = std::min(m_s.lookAhead, 6);   // High Performance is ClipGuard+ only
+			m_laUser        = NormLookAhead((int)s->lookAhead);
+			if (!m_s.plus) m_laUser = std::min(m_laUser, 6);   // High Performance is ClipGuard+ only
+			ApplyHold();   // public 2.0.3: or the automatic look-ahead's pick
 			m_s.overlayOn   = s->overlayOn != 0;
 			m_s.infoOn      = s->infoOn != 0;
 			m_s.infoMore    = s->infoOn == 2;   // 2.264.0
