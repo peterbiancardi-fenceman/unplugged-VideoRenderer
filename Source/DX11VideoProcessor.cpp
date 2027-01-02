@@ -6464,7 +6464,8 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	}
 
 	m_rtStart = rtStart;
-	++m_cgSampleNo;   // 2.261.0: a new frame (the look-ahead tells it from the same frame drawn again)
+	if (m_bSampleAgain) m_bSampleAgain = false;   // 2.0.2: the held sample again (settings while paused): the same frame
+	else ++m_cgSampleNo;   // 2.261.0: a new frame (the look-ahead tells it from the same frame drawn again)
 	m_rtClipGuardShownDelay = 0;   // set again by the look-ahead in Render when it holds a frame back
 	m_holdMs = 0;   // 2.167.0
 	CRefTime rtClock(rtStart);

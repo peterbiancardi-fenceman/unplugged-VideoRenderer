@@ -256,6 +256,9 @@ public:
 	virtual BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) = 0;
 
 	virtual HRESULT ProcessSample(IMediaSample* pSample) = 0;
+	// 2.0.2: set before ProcessSample is given the held sample a second time (settings came in while paused): the look-ahead must not
+	// take it for a new frame (it kept it again, and the paused picture moved on a frame). ProcessSample clears it.
+	bool m_bSampleAgain = false;
 	virtual HRESULT Render(int field, const REFERENCE_TIME frameStartTime) = 0;
 	virtual HRESULT FillBlack() = 0;
 

@@ -2317,7 +2317,11 @@ STDMETHODIMP_(void) CMpcVideoRenderer::SetSettings(const Settings_t& setings)
 			// invalid, leaving grade changes invisible on a still frame.
 			m_bInReceive = FALSE;
 
+			// 2.0.2: this is the frame already held, not a new one. The look-ahead counted it as new, kept it a second time and showed
+			// the next frame in line: every settings change and every DBLE+ on / off on a paused film moved the picture on by one frame.
+			m_VideoProcessor->m_bSampleAgain = true;
 			DoRenderSample(m_pMediaSample);
+			m_VideoProcessor->m_bSampleAgain = false;
 		}
 		Redraw();
 	}
