@@ -1365,7 +1365,12 @@ public:
 	bool m_shpOn = false; float m_shpPeak = 1.0f;   // shape given back in the bright areas (its map is bound to t6)
 	float m_dpFlat = 0.0f;   // 2.252.0: Smooth deep scenes (CDX11VideoProcessor::DpFlat), with the lift per area only
 	bool m_dpRoll = false;   // the roll-off goes by the shot's table (bound to t5)
-	void SetDpArea(bool on, float lo, float hi, bool ai = false) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; }
+	// 2.280.0: hiRaw = the scene's own full-lift point (before the gap was widened): 2.249.2's fade goes by it
+	float m_dpHiRaw = 1.0f;
+	void SetDpArea(bool on, float lo, float hi, bool ai, float hiRaw) { m_dpArea = on; m_dpAi = ai; m_dpLo = lo; m_dpHi = hi; m_dpHiRaw = hiRaw; }
+	// 2.249.2's fade of the per-area lift in a scene that is essentially black: the lift 'gain' (signal) as the picture pass gets it,
+	// for a full-lift point hi (2.4 * log2(signal)): none at 1.5% signal and under, all of it from 4.0%
+	static float DpFaded(float gain, float hi) { const float u = std::clamp((hi + 14.5414f) / 3.3961f, 0.0f, 1.0f); return 1.0f + (gain - 1.0f) * (u * u * (3.0f - 2.0f * u)); }
 	// 2.239.0: + ts / riseTgt / first: the DBLE High (Predictive) model's rules (2.234.0), as the main model
 	struct DcEarly { float L = 1.0f, L0 = 1.0f, T = 0.0f, Dur = 0.0f, fallL0 = 1.0f, ps = 1.0f, ts = 1.0f, riseTgt = 1.0f; bool rising = false, falling = false, have = false, first = false; int win = 0; };
 	DcEarly m_de;
@@ -1967,8 +1972,8 @@ public:
 				// fade dpGain -> 1 (no lift) over 1.5%..4.0% of signal (m_dpHi is 2.4*log2(signal): -14.5414..-11.1453).
 				// The clamp at the lift (main shader) pulls the AI detail down with it. m_dpHi is averaged over the shot,
 				// so the fade is smooth, no new flicker.
-				const float u = std::clamp((m_dpHi + 14.5414f) / 3.3961f, 0.0f, 1.0f);
-				cb.dpGain = 1.0f + (cb.dpGain - 1.0f) * (u * u * (3.0f - 2.0f * u));
+				// 2.280.0: the fade goes by the scene's own full-lift point (m_dpHiRaw), not by the one the wider gap moved up
+				cb.dpGain = DpFaded(cb.dpGain, m_dpHiRaw);
 			}
 			if (m_dpRoll) cb.dpRollOn = 1.0f;
 		}

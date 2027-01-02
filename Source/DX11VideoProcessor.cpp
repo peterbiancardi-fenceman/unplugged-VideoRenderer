@@ -10696,7 +10696,7 @@ void CDX11VideoProcessor::DpLevels()
 		if (k > m_dbProc || (k + kDpLead + 3 > m_dbProc && k > next + 12)) break;
 		const DpFrame& q = m_dpF[(size_t)(k & 63)];
 		const float was = m_dpL;
-		if (!m_dpOn) { m_dpRun = false; m_dpL = 1.0f; m_dpQuick = 0; }
+		if (!m_dpOn) { m_dpRun = false; m_dpL = 1.0f; m_dpQuick = 0; m_dpClimb = 0; }
 		else {
 			bool black = false;   // the first picture frame after black
 			const bool first = !m_dpRun;   // down from the full laser before it
@@ -10706,7 +10706,7 @@ void CDX11VideoProcessor::DpLevels()
 				m_dpStartTo = k;
 				for (int j = 1; j <= kDpLead; j++) {
 					const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
-					if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break;
+					if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0 || DlChange(k + j) == 3) break;   // 2.282.0: nor past a change of shot
 					need = std::max(need, f.t);
 					m_dpStartTo = k + j;
 				}
@@ -10721,6 +10721,25 @@ void CDX11VideoProcessor::DpLevels()
 					if (mark) m_dpMarkAt = k;
 					if (!again) m_dpQuick = mark ? 3 : 0;
 				}
+				m_dpClimb = 0;
+			}
+			else if (DlChange(k) == 3) {
+				// 2.282.0 (Peter, 1 Jan 2027: "I would prefer that the laser never come up on that dark scene", "Let's try half a second"):
+				// a change of shot (2.250.12's, the one that flows) to a shot that asks for more. Nothing rises for it before it (the
+				// look-ahead below stops at the change); from its first frame the laser climbs to the most its start asks for (the frames
+				// seen ahead, up to the next change) in half a second, by the same share each frame, whatever the size of the step
+				// (never slower than kDpStep). First Blood 0:51:00: 5% to 51% over the dark scene's last 1.2 s ("the laser gave up").
+				float need = q.t; long long to = k;
+				for (int j = 1; j <= kDpLead; j++) {
+					const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
+					if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0 || DlChange(k + j) == 3) break;
+					need = std::max(need, f.t); to = k + j;
+				}
+				if (need > was) {
+					m_dpStartTo = to; m_dpAim = need; m_dpLag = 0.0f; m_dpLagRate = 0.0f; m_dpFall = false;
+					m_dpClimb = std::max(1, (int)std::lround(0.5f / dt));
+					m_dpClimbR = std::max(kDpStep, std::pow(need / std::max(was, kDpDeepest), 1.0f / (float)m_dpClimb));
+				}
 			}
 			float low = q.t;   // what it may come down to now: at a shot's start not under what the rest of that start asks for
 			const float dur = DpRiseTime(q.a);
@@ -10734,7 +10753,7 @@ void CDX11VideoProcessor::DpLevels()
 			float up = std::max(0.0f, q.t - m_dpAim), hi = q.t, g = 1.0f, least = q.t; bool soft = false;   // this frame's step up, the most asked for from here on   // 2.250.12: soft = past a shot change (it flows)
 			for (int j = 1; j <= kDpLead; j++) {
 				const DpFrame& f = m_dpF[(size_t)((k + j) & 63)];
-				if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break; if (DlChange(k + j) == 3) soft = true;   // a new shot, or not known yet   // 2.250.12
+				if (k + j > m_dbProc || f.key != k + j || DpNewShot(k + j) != 0) break; if (DlChange(k + j) == 3) break;   // a new shot, or not known yet   // 2.250.12: a change of shot that flows was looked past (soft)   // 2.282.0: no longer: nothing rises before it
 				m_dpSeen = k + j;
 				if (k + j <= m_dpStartTo) low = std::max(low, f.t);
 				g *= kDpStep;
@@ -10760,6 +10779,7 @@ void CDX11VideoProcessor::DpLevels()
 			if (m_dpLag <= 0.0f) m_dpLagRate = 0.0f;
 			float top = was * kDpStep;   // the most it may have now
 			if (black) top = std::max(top, least);
+			else if (m_dpClimb > 0) { top = was * m_dpClimbR; m_dpClimb--; }   // 2.282.0: the half second after a change of shot
 			else if (m_dpQuick > 0) top = was * kDpQuick[3 - m_dpQuick--];
 			m_dpL = std::clamp(std::clamp(m_dpAim - m_dpLag, was / kDpStep, top), kDpDeepest, 1.0f);
 		}
@@ -11290,6 +11310,16 @@ bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
 		const DlFrame& q = m_dl[(size_t)((a + i) & 63)];
 		lo += cb.w[i] * q.lo; hi += cb.w[i] * q.hi;
 	}
+	// 2.280.0 (Peter, 1 Jan 2027, "build it with half the size of the lift"): from no lift to all of it is never a smaller step than
+	// half the lift's own size (in signal: all of it from lo x the square root of the lift; 3.48x: lo x 1.87). Before, half a stop of
+	// light was the least (in DlNumbers and the shaders; both still there, under this): First Blood's dark scene (black near 3% signal,
+	// the scene's average light hardly above it) had no lift at 3.1% and all 3.48x from 3.6%: a dim figure glowed against its
+	// background. The lift is the one the picture pass uses (2.249.2's fade, by the scene's own point, kept in m_dlHiRaw).
+	m_dlHiRaw = hi;
+	{
+		const float full = 1.0f / std::clamp(std::pow(m_dpShownShare, 1.0f / m_sigGamma), 0.05f, 1.0f);   // as SetDpLift takes it
+		hi = std::max(hi, lo + 1.2f * std::log2(std::max(CClipGuard::DpFaded(full, hi), 1.0f)));
+	}
 	cb.n[0] = n;
 	m_pDeviceContext->UpdateSubresource(m_dlCBT, 0, nullptr, &cb, 0, 0);
 	DlPass(4, m_dlSrv[0], 4, m_dlCBT, 120, 68);
@@ -11298,9 +11328,10 @@ bool CDX11VideoProcessor::DlMap(long long s, float& lo, float& hi)
 	const ULONGLONG now = GetTickCount64();
 	if (now - m_dlLogT >= 1000) {
 		m_dlLogT = now;
-		char t[260];
-		sprintf_s(t, "DBLE+: lift per area: shown frame %lld, laser %.1f%%, no lift at %.2f%% signal, all of it (%.2fx) from %.1f%% up, averaged over frames %lld to %lld%s",
-			s, m_dpShownShare * 100.0f, std::exp2(lo / 2.4f) * 100.0f, std::pow(m_dpShownShare, -1.0f / m_sigGamma), std::exp2(hi / 2.4f) * 100.0f, a, b, mv ? " (moving)" : "");
+		char t[340], wd[64] = "";
+		if (hi > m_dlHiRaw + 1e-4f) sprintf_s(wd, " (step widened, the scene's own %.1f%%)", std::exp2(m_dlHiRaw / 2.4f) * 100.0f);   // 2.280.0
+		sprintf_s(t, "DBLE+: lift per area: shown frame %lld, laser %.1f%%, no lift at %.2f%% signal, all of it (%.2fx) from %.1f%% up%s, averaged over frames %lld to %lld%s",
+			s, m_dpShownShare * 100.0f, std::exp2(lo / 2.4f) * 100.0f, std::pow(m_dpShownShare, -1.0f / m_sigGamma), std::exp2(hi / 2.4f) * 100.0f, wd, a, b, mv ? " (moving)" : "");
 		LaserLogLine(t);
 	}
 	return true;
@@ -11394,7 +11425,11 @@ void main(uint3 id : SV_DispatchThreadID)
 	const uint i = id.y * 960 + id.x;
 	const float4 m = a[i];
 	const float lc = l[i].x, base = m.x * lc + m.y;
-	const float face = Q.z > 0 || T.w > 0.0 ? saturate(m.z * lc + m.w) : 0.0;
+	// 2.281.0 (Peter, 1 Jan 2027: "a face should get a little more lift than other things, but not enough to make them glow", "25%"):
+	// a face (and the people's outline) gets what its own level earns plus a quarter of the rest of the lift; it was all of it.
+	// First Blood 0:50:58 with 2.280.0's wider step: the face alone at all 3.48x "lit him up like a candle".
+	// 2.282.0 (Peter: "25% is still too much for the face. I think we need to change it to like 5%"): 0.05 (was 0.25)
+	const float face = Q.z > 0 || T.w > 0.0 ? 0.05 * saturate(m.z * lc + m.w) : 0.0;
 	const uint u = ar[i];
 	const float area = f16tof32(u & 0xffff) * lc + f16tof32(u >> 16);
 	const float f0 = saturate((area - P.x) / max(P.w - P.x, 0.5)), f = lerp(f0 + (1.0 - f0) * U.x, 1.0, face);   // 2.252.0: Smooth deep scenes
@@ -13999,7 +14034,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 				float lo = 0.0f, hi = 1.0f;
 				const bool area = !test && DlMap(k, lo, hi);
 				const bool ai = area && AiMap(pShow, k, rect, lo, hi);   // 2.244.21
-				m_ClipGuard.SetDpArea(area, lo, hi, ai);
+				m_ClipGuard.SetDpArea(area, lo, hi, ai, area ? m_dlHiRaw : hi);   // 2.280.0
 				m_ClipGuard.m_dpFlat = area ? DpFlat() : 0.0f;   // 2.252.0: Smooth deep scenes
 				if (area && bendIn && (m_ClipGuard.InfoVisible() || (m_view.magic == 0x56574543 && m_view.tablet == 1 && (++m_tabN % 6) == 0))) LiftAvg(pShow, rect, ai, lo, hi);   // 2.262.1: the banner's lift dial   // 2.266.0: and the tablet app's (every 6th frame while the banner is not up)
 				if (DiagOn()) DiagPic(pShow, rect, bendIn && !bBypass, area, ai, lo, hi);   // 2.273.0: the tablet app's Diagnostics page: the lift picture

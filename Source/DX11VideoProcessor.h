@@ -1218,6 +1218,7 @@ private:
 	// picture frame at once to the least from which kDpStep still gets there in time. DBLE+ only (EBL+ as before). m_dpQuick: how many are left
 	static constexpr float kDpQuick[3] = { 1.50f, 1.30f, 1.20f };
 	int m_dpQuick = 0;
+	int m_dpClimb = 0; float m_dpClimbR = 1.0f;   // 2.282.0: after a change of shot to one that asks for more: frames left of the half-second climb, and its step
 	long long m_dpMarkAt = -1000;   // the last frame marked as a cut: marks within 3 frames of each other (flashes) are one cut
 	static constexpr float kDpDeepest = 1.0f / 20.0f;   // 2.244.15: the deepest choice; a frame's own floor is already in what it asks for (m_dpF t)   // 2.257.0: 20x (was 1 / 12): the TITAN's 16x and 20x
 	float DpFloor() const { const int d = m_view.magic == 0x56574543 ? m_view.dpDeep : 0; return 1.0f / (float)(d >= 5 && d <= 20 ? d : 8); }   // Deepest dimming, for the frames measured from now on   // 2.257.0: up to 20 (the player offers 16 and 20 for the TITAN only)
@@ -1267,6 +1268,7 @@ private:
 	long long m_dlMapKey[64] = {};
 	bool m_dlTried = false, m_dlOk = false, m_dlShown = false;
 	ULONGLONG m_dlLogT = 0;
+	float m_dlHiRaw = 1.0f;   // 2.280.0: DlMap's full-lift point before the step was widened
 	CComPtr<ID3D11ComputeShader> m_pCSDl[5];
 	CComPtr<ID3D11Buffer> m_dlBuf[5], m_dlCB, m_dlCBT, m_dblCB;
 	CComPtr<ID3D11UnorderedAccessView> m_dlUav[5];
